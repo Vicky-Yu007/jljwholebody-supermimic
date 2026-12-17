@@ -54,7 +54,14 @@ class Native:
 
 @torch.no_grad()
 def main(work, port, case):
-    cases = [c for c in CASES if c[0]==case] if port else CASES
+    stress = len(sys.argv)>4 and sys.argv[4]=='stress'
+    perturb = None
+    if stress:
+        from stress import CASES as trials, Perturb
+        perturb = Perturb()
+    else:
+        trials = CASES
+    cases = [c for c in CASES if c[0]==case] if port else trials
     if not cases:
         raise ValueError([c[0] for c in CASES])
     n = len(cases)
@@ -98,7 +105,7 @@ def main(work, port, case):
         initial = robot.data.joint_pos.clone()
     def action(_):
         nonlocal tick
-        if not port and tick==550:
+        if not port and not stress and tick==550:
             v = torch.cat([robot.data.root_link_lin_vel_w,robot.data.root_link_ang_vel_w],1)
             v[:,1] += v.new_tensor([c[4] for c in cases])
             ii = torch.tensor([i for i,c in enumerate(cases) if c[4]],device=env.device)
@@ -110,12 +117,16 @@ def main(work, port, case):
             state[:,61:] = gravity
         if not np.isfinite(state).all():
             raise RuntimeError('Invalid simulated sensor data')
+        if perturb:
+            state = perturb.sense(state)
         y, phases, frames = engine.infer(state,requested)
         action.phases = phases
         if status is not None and tick%5==0:
             status.content = f'**{tick/50:.1f}s · {phases[0]} · frame {frames[0]} · 推杆 {int(requested)}**'
         u = min(tick/50,1.)
         target = torch.lerp(initial,initial.new_tensor(y),u*u*(3-2*u))
+        if perturb:
+            target = initial.new_tensor(perturb.actuate(target.cpu().numpy()))
         tick += 1
         return (target-robot.data.default_joint_pos)/.18
 
@@ -182,6 +193,9 @@ def main(work, port, case):
                 print(f'{t+1}/1850 ticks, {n} cases',flush=True)
         xy,speeds,tilts,failures = [torch.stack(x).cpu().numpy() for x in (xy,speeds,tilts,failures)]
         phases = np.array(phases)
+        if stress:
+            work = work/'stress'
+            work.mkdir(exist_ok=True)
         np.savez_compressed(work/'trace.npz',xy=xy,speed=speeds,tilt=tilts,failed=failures,phase=phases)
         passed = 0
         with (work/'summary.csv').open('w',newline='') as out:

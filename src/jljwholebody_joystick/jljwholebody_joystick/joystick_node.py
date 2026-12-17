@@ -109,6 +109,7 @@ class JljWholebodyJoystickNode(Node):
         self.device: Optional[InputDevice] = None
         self.reader_thread: Optional[Thread] = None
         self.lock = Lock()
+        self.wait_for_neutral = True
 
         self.msg = Joy()
         self.msg.header.frame_id = self.frame_id
@@ -130,8 +131,25 @@ class JljWholebodyJoystickNode(Node):
             self.get_logger().warn("Waiting for joystick controller...")
             return
 
-        self.device = device
-        self.init_axis(device)
+        try:
+            self.init_axis(device)
+            # Input devices need not emit an event for an already held control.
+            values = {code: self.normalize(code, device.absinfo(code).value)
+                      for code in self.axis_map if code in self.axis_min}
+            keys = set(device.active_keys())
+        except OSError as exc:
+            device.close()
+            self.get_logger().warn(f"Joystick initialization failed: {exc}")
+            return
+        with self.lock:
+            self.msg.axes = [0.0] * 8
+            self.msg.buttons = [0] * 16
+            for code, value in values.items():
+                self.msg.axes[self.axis_map[code]] = value
+            for code in keys.intersection(self.button_map):
+                self.msg.buttons[self.button_map[code]] = 1
+            self.wait_for_neutral = True
+            self.device = device
         self.get_logger().info(f"Connected joystick: {device.name} ({device.path})")
 
         self.reader_thread = Thread(target=self.read_events, daemon=True)
@@ -231,6 +249,9 @@ class JljWholebodyJoystickNode(Node):
 
         try:
             for event in device.read_loop():
+                if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
+                    self.get_logger().warn("Joystick input overflow, reconnecting")
+                    break
                 if event.type == ecodes.EV_ABS and event.code in self.axis_map:
                     index = self.axis_map[event.code]
                     value = self.normalize(event.code, event.value)
@@ -247,11 +268,22 @@ class JljWholebodyJoystickNode(Node):
                 device.close()
             except OSError:
                 pass
-            if self.device is device:
-                self.device = None
+            with self.lock:
+                if self.device is device:
+                    self.device = None
+                    self.wait_for_neutral = True
+                    self.msg.axes = [0.0] * 8
+                    self.msg.buttons = [0] * 16
 
     def publish_joy(self) -> None:
         with self.lock:
+            # Let the deployment watchdog detect lost input. Never re-stamp stale axes.
+            if self.device is None:
+                return
+            if self.wait_for_neutral:
+                if any(self.msg.buttons) or any(abs(x) > 0.05 for x in self.msg.axes):
+                    return
+                self.wait_for_neutral = False
             msg = Joy()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = self.frame_id
