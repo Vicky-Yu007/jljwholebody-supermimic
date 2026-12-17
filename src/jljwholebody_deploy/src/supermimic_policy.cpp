@@ -27,7 +27,8 @@ SuperMimicPolicy::SuperMimicPolicy(
   const int inference_threads, const std::filesystem::path & calibration)
 {
   const auto profile = YAML::LoadFile((bundle / "profile.yaml").string());
-  if (profile["schema_version"].as<int>() != 1 || profile["fps"].as<double>() != kRateHz) {
+  if ((profile["schema_version"].as<int>() != 1 &&
+    !(profile["schema_version"].as<int>() == 2 && profile["controller"].as<std::string>() == "stick_v1")) || profile["fps"].as<double>() != kRateHz) {
     throw std::runtime_error("unsupported SuperMimic profile version or frame rate");
   }
   const auto joints = profile["joints"];

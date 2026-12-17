@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "jljwholebody_deploy/supermimic_policy.hpp"
+#include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/wholebody_policy.hpp"
 #include "jljwholebody_hardware/dm_motor_manager.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
@@ -2278,6 +2279,13 @@ private:
     {
       throw std::runtime_error("danc requires a dedicated button, a valid takeover, and 50 Hz");
     }
+    const auto profile = YAML::LoadFile(config_.danc_bundle_path + "/profile.yaml");
+    if (profile["schema_version"].as<int>() == 2) {
+      if (std::abs(config_.danc_takeover_duration_s - 1.0) > 1e-6) {
+        throw std::runtime_error("stick_v1 requires one second takeover");
+      }
+      stick_ = std::make_unique<jljwholebody_deploy::Stick>(profile);
+    }
     danc_policy_ = std::make_unique<SuperMimicPolicy>(
       config_.danc_bundle_path, config_.policy.joint_names, config_.policy.inference_threads,
       config_.danc_joint_calibration_path);
@@ -3038,12 +3046,27 @@ private:
     }
     if (generation != danc_applied_generation_) {
       danc_policy_->reset();
+      if (stick_) stick_->reset();
       danc_applied_generation_ = generation;
     }
     const std::array<float, 3> angular_velocity {
       static_cast<float>(imu.angular_velocity[0]),
       static_cast<float>(imu.angular_velocity[1]),
       static_cast<float>(imu.angular_velocity[2])};
+    if (stick_) {
+      JoySnapshot joy;
+      {
+        std::lock_guard<std::mutex> guard(joy_mutex_);
+        joy = latest_joy_;
+      }
+      const auto axis = config_.joystick.command.lin_x_axis_index;
+      if (!joy.valid || axis < 0 || static_cast<std::size_t>(axis) >= joy.axes.size() ||
+          SteadyClock::now() - joy.stamp > to_steady_duration(config_.loop.joy_timeout_s)) {
+        throw std::runtime_error("stick_v1 requires fresh joystick data");
+      }
+      frame = stick_->step(command_from_joy(joy)[0], compute_projected_gravity(imu.orientation)[2],
+        std::hypot(angular_velocity[0], angular_velocity[1], angular_velocity[2]));
+    }
     const auto & targets = danc_policy_->step(
       state.positions, state.velocities, angular_velocity, compute_projected_gravity(imu.orientation),
       frame);
@@ -3051,7 +3074,8 @@ private:
     if (current_mode_.load() == Mode::kDanc && generation == danc_generation_) {
       danc_targets_ = targets;
       danc_last_policy_time_ = step_start;
-      danc_frame_ += preparing ? 0U : 1U;
+      if (stick_) danc_frame_ = frame;
+      else danc_frame_ += preparing ? 0U : 1U;
     }
   }
 
@@ -5306,6 +5330,7 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   std::unique_ptr<OnnxPolicyRuntime> policy_runtime_;
   std::unique_ptr<WholebodyObservationHistory> observation_history_;
   std::unique_ptr<SuperMimicPolicy> danc_policy_;
+  std::unique_ptr<jljwholebody_deploy::Stick> stick_;
   std::vector<std::string> motor_names_;
   std::vector<MotorConfig> motor_configs_;
   std::unordered_map<std::string, std::size_t> joint_name_to_index_;
