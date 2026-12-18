@@ -18,7 +18,7 @@ extern "C" Engine *stick_open(const char *dir) {
 }
 extern "C" const char *stick_step(Engine *e,const double *s,float axis,double *out) {
   try {
-    int f=e->stick.step(axis,s[63],std::hypot(s[58],s[59],s[60]));
+    int f=e->stick.step(axis,s[63],std::hypot(s[58],s[59],s[60]), Stick::max_speed(s+29,29));
     const auto &y=e->policy.step({s,s+29},{s+29,s+58},
       {float(s[58]),float(s[59]),float(s[60])},{float(s[61]),float(s[62]),float(s[63])},f);
     std::copy(y.begin(),y.end(),out);

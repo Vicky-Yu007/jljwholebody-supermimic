@@ -8,13 +8,15 @@ int main(int argc,char **argv) {
   assert(argc==2);
   auto p=YAML::LoadFile(argv[1]);
   Stick s(p);
-  auto tick=[&](float axis){return s.step(axis,-1,0);};
+  auto tick=[&](float axis){return s.step(axis,-1,0,0);};
   for(int i=0;i<500;++i) assert(tick(1)==0);
   for(int i=0;i<25;++i) tick(0);
-  assert(s.step(1,-.98,0)==0);
+  assert(s.step(1,-.98,0,0)==0);
   assert(tick(1)==0);
   for(int i=0;i<25;++i) tick(0);
-  assert(s.step(1,-1,.3)==0);
+  assert(s.step(1,-1,.3,0)==0);
+  for(int i=0;i<25;++i) tick(0);
+  assert(s.step(1,-1,0,.21)==0);
   for(int i=0;i<25;++i) tick(0);
   assert(tick(.34)==0 && tick(.36)==195 && tick(.2)==196);
   bool caught=false;
@@ -26,6 +28,11 @@ int main(int argc,char **argv) {
     s.reset();
     for(int i=0;i<250;++i) assert(tick(0)==0);
     for(int i=0;i<n;++i) {int f=tick(1); assert(f>=195 && f<727);}
+    if(n<=40) {
+      assert(tick(0)==0 && std::string(s.phase)=="cancel_start");
+      assert(tick(1)==0);
+      continue;
+    }
     int k=0;
     while(true) {
       int f=tick(0);
