@@ -4,7 +4,7 @@ from candidate import *
 cap=cap.astype(float)
 import os
 import yaml
-motors={v['name']:v for v in yaml.safe_load(open(Path(__file__).with_name('motor_candidate.yaml')))['motors']}
+motors={v['name']:v for v in yaml.safe_load(open('src/jljwholebody_deploy/config/motors_22000.yaml'))['motors']}
 for i,j in enumerate(joints):
  if i in (4,5,10,11,13,14):continue
  motor=motors['waistyaw' if i==12 else j['name']]
@@ -22,7 +22,7 @@ direct=[j for j in range(29) if j not in (4,5,10,11,13,14)]
 offset=ct.CDLL("./takeover.so").offset
 offset.argtypes=[ct.c_double]*3
 offset.restype=ct.c_double
-def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False):
+def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, release_test=None):
  name,roll,pitch,feedback,lag,onset=args
  for j in range(15,29):
   kp[j]=joints[j]['kp']*arm;kd[j]=joints[j]['kd']*arm
@@ -55,7 +55,11 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False):
   state[61],state[63]=state[61]*c-state[63]*s,state[61]*s+state[63]*c
   state[59]+=gyro;state[:29]+=pattern*math.radians(enc)
   axis = (250<=t<850 or 1150<=t<1550) if viewer is None else viewer.axis
-  y,p,_=e.infer(state[None],axis);phase=p[0]
+  if release_test is not None:
+   axis=release_test.input_at(t,d)
+  y,p,frames=e.infer(state[None],axis);phase=p[0]
+  if release_test is not None:
+   release_test.observe(t,phase,d,frames[0])
   if viewer is not None and viewer.draw(d,t,phase):break
   targets.append(y[0]);target=targets[max(0,len(targets)-1-td)]
   for sub in range(10):

@@ -4,7 +4,7 @@ from candidate import *
 cap=cap.astype(float)
 import os
 import yaml
-motors={v['name']:v for v in yaml.safe_load(open(Path(__file__).with_name('motor_candidate.yaml')))['motors']}
+motors={v['name']:v for v in yaml.safe_load(open('src/jljwholebody_deploy/config/motors_22000.yaml'))['motors']}
 for i,j in enumerate(joints):
  if i in (4,5,10,11,13,14):continue
  motor=motors['waistyaw' if i==12 else j['name']]

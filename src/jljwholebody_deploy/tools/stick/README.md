@@ -1,3 +1,5 @@
+> 本文为 20000 步历史记录。22000 步请前往[手柄部署首页](../../../../README.md)和[闭环复测](../../../../offline/stick22000_fixed/README.md)。
+
 # SuperMimic stick_v1
 
 Simulation candidate for the 20000-step forward/stop policy. No hardware qualification.

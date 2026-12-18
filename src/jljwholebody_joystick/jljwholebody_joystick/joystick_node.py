@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+from math import isfinite
 from threading import Lock, Thread
+from time import monotonic
 from typing import Dict, Iterable, Optional
 
 import rclpy
@@ -51,9 +54,11 @@ class JljWholebodyJoystickNode(Node):
             self.get_parameter("frame_id").get_parameter_value().string_value
         )
 
-        if publish_rate <= 0.0:
+        if not isfinite(self.deadzone) or not 0.0 <= self.deadzone < 1.0:
+            raise ValueError("deadzone must be in [0, 1)")
+        if not isfinite(publish_rate) or publish_rate <= 0.0:
             raise ValueError("publish_rate must be greater than 0")
-        if reconnect_period <= 0.0:
+        if not isfinite(reconnect_period) or reconnect_period <= 0.0:
             raise ValueError("reconnect_period must be greater than 0")
 
         self.publisher = self.create_publisher(Joy, self.joy_topic, 10)
@@ -110,6 +115,7 @@ class JljWholebodyJoystickNode(Node):
         self.reader_thread: Optional[Thread] = None
         self.lock = Lock()
         self.wait_for_neutral = True
+        self.reconnect_after = 0.0
 
         self.msg = Joy()
         self.msg.header.frame_id = self.frame_id
@@ -123,8 +129,9 @@ class JljWholebodyJoystickNode(Node):
         self.ensure_connected()
 
     def ensure_connected(self) -> None:
-        if self.device is not None:
-            return
+        with self.lock:
+            if self.device is not None or monotonic() < self.reconnect_after:
+                return
 
         device = self.find_device()
         if device is None:
@@ -137,8 +144,9 @@ class JljWholebodyJoystickNode(Node):
             values = {code: self.normalize(code, device.absinfo(code).value)
                       for code in self.axis_map if code in self.axis_min}
             keys = set(device.active_keys())
-        except OSError as exc:
-            device.close()
+        except (OSError, ValueError) as exc:
+            with suppress(OSError):
+                device.close()
             self.get_logger().warn(f"Joystick initialization failed: {exc}")
             return
         with self.lock:
@@ -157,20 +165,30 @@ class JljWholebodyJoystickNode(Node):
 
     def find_device(self) -> Optional[InputDevice]:
         paths = [self.device_path] if self.device_path else list_devices()
-
+        selected = None
         for path in paths:
             if not path:
                 continue
+            device = None
             try:
                 device = InputDevice(path)
                 if not self.is_supported_device(device):
-                    device.close()
                     continue
-                return device
+                if selected is not None:
+                    self.get_logger().warn(
+                        "Multiple compatible gamepads, specify joystick_device_path"
+                    )
+                    with suppress(OSError):
+                        selected.close()
+                    return None
+                selected, device = device, None
             except OSError as exc:
                 self.get_logger().debug(f"Cannot open joystick device {path}: {exc}")
-
-        return None
+            finally:
+                if device is not None:
+                    with suppress(OSError):
+                        device.close()
+        return selected
 
     def is_supported_device(self, device: InputDevice) -> bool:
         if self.device_name_contains:
@@ -179,11 +197,13 @@ class JljWholebodyJoystickNode(Node):
                 return False
 
         capabilities = device.capabilities()
-        if ecodes.EV_ABS not in capabilities:
-            return False
-
-        abs_codes = self.flatten_codes(capabilities[ecodes.EV_ABS])
-        return ecodes.ABS_X in abs_codes and ecodes.ABS_Y in abs_codes
+        axes = self.flatten_codes(capabilities.get(ecodes.EV_ABS, ()))
+        keys = self.flatten_codes(capabilities.get(ecodes.EV_KEY, ()))
+        # Left stick, LT and every mode switch used by the deployment node.
+        return (
+            {ecodes.ABS_X, ecodes.ABS_Y, ecodes.ABS_Z} <= axes
+            and {ecodes.BTN_A, ecodes.BTN_X, ecodes.BTN_TL, ecodes.BTN_TR} <= keys
+        )
 
     @staticmethod
     def flatten_codes(codes: Iterable[object]) -> set:
@@ -197,17 +217,17 @@ class JljWholebodyJoystickNode(Node):
 
     def init_axis(self, device: InputDevice) -> None:
         capabilities = device.capabilities(absinfo=True)
-        if ecodes.EV_ABS not in capabilities:
-            return
-
         self.axis_center.clear()
         self.axis_min.clear()
         self.axis_max.clear()
 
-        for code, info in capabilities[ecodes.EV_ABS]:
+        for code, info in capabilities.get(ecodes.EV_ABS, ()):
             self.axis_min[code] = float(info.min)
             self.axis_max[code] = float(info.max)
             self.axis_center[code] = (float(info.max) + float(info.min)) / 2.0
+        for code in (ecodes.ABS_X, ecodes.ABS_Y, ecodes.ABS_Z):
+            if code not in self.axis_min or self.axis_max[code] <= self.axis_min[code]:
+                raise ValueError(f"Missing or invalid gamepad axis {code}")
 
     def normalize(self, code: int, value: int) -> float:
         minv = self.axis_min.get(code, 0.0)
@@ -215,6 +235,7 @@ class JljWholebodyJoystickNode(Node):
         if maxv <= minv:
             return 0.0
 
+        value = min(max(value, minv), maxv)
         if code in [ecodes.ABS_Z, ecodes.ABS_RZ]:
             normalized = (float(value) - minv) / (maxv - minv)
             return 0.0 if normalized < 0.05 else normalized
@@ -247,33 +268,41 @@ class JljWholebodyJoystickNode(Node):
         if device is None:
             return
 
+        axes, buttons = list(self.msg.axes), list(self.msg.buttons)
         try:
             for event in device.read_loop():
                 if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
                     self.get_logger().warn("Joystick input overflow, reconnecting")
                     break
-                if event.type == ecodes.EV_ABS and event.code in self.axis_map:
+                if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_REPORT:
+                    # Never publish a partial packet (for example A and RB
+                    # from different gamepad reports).
+                    with self.lock:
+                        if self.device is not device:
+                            return
+                        self.msg.axes = list(axes)
+                        self.msg.buttons = list(buttons)
+                elif event.type == ecodes.EV_ABS and event.code in self.axis_map:
                     index = self.axis_map[event.code]
                     value = self.normalize(event.code, event.value)
-                    with self.lock:
-                        self.msg.axes[index] = value
+                    axes[index] = value
                 elif event.type == ecodes.EV_KEY and event.code in self.button_map:
                     index = self.button_map[event.code]
-                    with self.lock:
-                        self.msg.buttons[index] = int(event.value)
+                    buttons[index] = int(bool(event.value))
         except OSError as exc:
             self.get_logger().warn(f"Joystick disconnected: {exc}")
         finally:
-            try:
-                device.close()
-            except OSError:
-                pass
             with self.lock:
                 if self.device is device:
                     self.device = None
+                    # Let the 0.5 s deployment watchdog see an interruption
+                    # even if the periodic reconnect timer fires immediately.
+                    self.reconnect_after = monotonic() + 0.6
                     self.wait_for_neutral = True
                     self.msg.axes = [0.0] * 8
                     self.msg.buttons = [0] * 16
+            with suppress(OSError):
+                device.close()
 
     def publish_joy(self) -> None:
         with self.lock:

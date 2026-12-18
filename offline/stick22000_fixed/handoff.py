@@ -1,5 +1,7 @@
 from unchanged_fixed import *
-corrected.bias=-.04
+corrected.bias=cfg['danc']['stick_stand_pitch_rad']
+assert cfg['danc']['takeover_duration_s']==1 and cfg['danc']['stick_pitch_peak_rad']==corrected.bias==-.04
+assert f['transition_duration_s']==5 and not f['hold_current_pose_on_entry']
 from handoff_trial import trial
 def run(inputs, short=False):
  args,peak,duration,mode=inputs

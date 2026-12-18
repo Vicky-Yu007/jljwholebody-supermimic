@@ -16,6 +16,14 @@ namespace jljwholebody_hardware::dm_motor
 class MotorManager
 {
 public:
+  // Parse and validate the same motor map without constructing CAN transports.
+  static std::vector<MotorConfig> inspect_config(const std::string & path)
+  {
+    MotorManager offline;
+    offline.load_config(path);
+    offline.validate_config();
+    return offline.configs_;
+  }
   explicit MotorManager(const std::string & config_path);
 
   const std::string & config_path() const;
@@ -49,6 +57,7 @@ public:
   bool poll_once(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
 
 private:
+  MotorManager() = default;
   struct InterfaceOptions
   {
     bool use_can_fd {true};

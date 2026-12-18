@@ -66,7 +66,10 @@ def generate_launch_description() -> LaunchDescription:
         name="jljwholebody_deploy",
         parameters=[
             {
-                "config_path": config_path,
+                "config_path": ParameterValue(config_path, value_type=str),
+                "stick_22000_live": ParameterValue(
+                    LaunchConfiguration("stick_22000_live"), value_type=bool
+                ),
                 "validate_config_only": ParameterValue(
                     validate_config_only, value_type=bool
                 ),
@@ -78,6 +81,7 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
             DeclareLaunchArgument("config_path", default_value=""),
+            DeclareLaunchArgument("stick_22000_live", default_value="false"),
             DeclareLaunchArgument("use_joystick", default_value="true"),
             DeclareLaunchArgument("use_imu", default_value="true"),
             DeclareLaunchArgument("validate_config_only", default_value="false"),

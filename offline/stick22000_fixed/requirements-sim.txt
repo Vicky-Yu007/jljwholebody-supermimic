@@ -1,0 +1,5 @@
+# Exact versions used for the offline reference run on Linux x86-64, Python 3.12.
+# The C++ ONNX Runtime distribution is installed separately.
+mujoco==3.16.0
+numpy==2.5.5
+PyYAML==6.0.3

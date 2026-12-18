@@ -25,3 +25,8 @@ __pycache__/
 
 # temp files
 *.log
+# Reconstituted at build time from checked-in parts
+/src/jljwholebody_deploy/config/policies/supermimic/stick_22000/policy.onnx.data
+/third_party/onnxruntime-linux-*/
+/third_party/cannelloni/build/
+/.venv-sim/

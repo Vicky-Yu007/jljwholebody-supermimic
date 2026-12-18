@@ -1074,6 +1074,8 @@ public:
   {
     declare_parameter<std::string>("config_path", "");
     declare_parameter<bool>("validate_config_only", false);
+    declare_parameter<bool>("stick_22000_live", false);
+    declare_parameter<bool>("stick_inputs_only", false);
   }
 
   ~JljWholebodyDeployNode() override
@@ -1085,7 +1087,69 @@ public:
   {
     load_config();
     initialize_danc_policy();
-    if (get_parameter("validate_config_only").as_bool()) {
+    const bool offline = get_parameter("validate_config_only").as_bool();
+    const bool live = get_parameter("stick_22000_live").as_bool();
+    const bool handoff = config_.stick_stand_pitch_rad != 0.0 ||
+      config_.stick_pitch_peak_rad != 0.0 ||
+      std::filesystem::path(config_.danc_bundle_path).filename() == "stick_22000" ||
+      std::filesystem::path(config_.config_path).filename() == "deploy.stick_22000.yaml";
+    const bool inputs_only = get_parameter("stick_inputs_only").as_bool();
+    if (inputs_only && (!handoff || live || offline)) {
+      throw std::runtime_error("stick_inputs_only is a dedicated non-driving test");
+    }
+    if (live && (!handoff || offline)) {
+      throw std::runtime_error("stick_22000_live requires the dedicated handoff profile and live mode");
+    }
+    if (handoff) {
+      if (!stick_ || !compensate_ || !danc_policy_ || danc_policy_->frame_count()!=2300 ||
+          !config_.danc_shadow_mode || config_.loop.enable_on_start ||
+          !config_.loop.disable_on_exit || !config_.policy.shadow_mode ||
+          config_.startup_mode != Mode::kPassive ||
+          !config_.danc_joint_calibration_path.empty() || !config_.danc_use_loco_joint_coordinates ||
+          config_.fixed_gains.hold_current_pose_on_entry ||
+          config_.fixed_gains.transition_duration_s!=5.0 ||
+          config_.stick_stand_pitch_rad!=-.04 || config_.stick_pitch_peak_rad!=-.04) {
+        throw std::runtime_error("Invalid 22000 configuration. Restore the verified handoff YAML and bundle.");
+      }
+      if (!offline && !live && !inputs_only) {
+        throw std::runtime_error("22000 hardware disabled. Use validate_config_only or the guarded live launcher.");
+      }
+      // Bind the actual motor map before any enable, even in a validation-only process.
+      motor_configs_ = MotorManager::inspect_config(config_.motor_config_path);
+      build_joint_index();
+      load_parallel_bindings();
+      load_direct_bindings();
+      if (motor_configs_.size()!=29 || parallel_bindings_.size()!=3 || direct_joint_bindings_.size()!=23) {
+        throw std::runtime_error("Expected 23 direct motors and three parallel pairs");
+      }
+      for (const auto & binding : parallel_bindings_) {
+        const bool waist = binding.name == "waist";
+        const float limit = waist ? 30.F : 40.F;
+        for (const auto *motor : {&binding.motor_1_config, &binding.motor_2_config}) {
+          if (motor->limits.torque_min!=-limit || motor->limits.torque_max!=limit ||
+              !(motor->max_output_torque>=limit)) {
+            throw std::runtime_error("Unexpected parallel MIT torque range: " + motor->name);
+          }
+        }
+      }
+      {
+        // Refuse a nonstandard button layout, polarity, or empty command mapping.
+        const auto & sw=config_.joystick.mode_switch;
+        const auto & cmd=config_.joystick.command;
+        if (sw.a_button_index!=0 || sw.lt_axis_index!=4 || sw.lb_button_index!=4 ||
+            sw.rb_button_index!=5 || sw.danc_button_index!=2 ||
+            cmd.lin_x_axis_index!=1 || cmd.lin_x_sign!=-1.0 || cmd.lin_x_scale!=1.0) {
+          throw std::runtime_error("Invalid stick gamepad layout");
+        }
+      }
+      if (live) {
+        config_.loop.enable_on_start = true;
+        config_.danc_shadow_mode = false;
+        RCLCPP_WARN(get_logger(), "LIVE stick 22000: enable on startup, danc output active, loco shadow");
+      }
+    }
+    if (offline) {
+      if (handoff) validate_stick_commands();
       initialize_policy_runtime(true);
       RCLCPP_INFO(
         get_logger(),
@@ -1099,7 +1163,7 @@ public:
       config_.imu_mount.roll_offset_deg,
       config_.imu_mount.pitch_offset_deg,
       config_.imu_mount.yaw_offset_deg);
-    error_log_ = std::make_unique<ErrorLog>(config_.error_log_path);
+    if (!inputs_only) error_log_ = std::make_unique<ErrorLog>(config_.error_log_path);
 
     joint_state_pub_ = create_publisher<sensor_msgs::msg::JointState>(
       config_.topics.joint_states,
@@ -1131,6 +1195,14 @@ public:
       rclcpp::SensorDataQoS(),
       std::bind(&JljWholebodyDeployNode::on_imu, this, std::placeholders::_1));
 
+    if (live) initialize_policy_runtime(true);
+    if (inputs_only) {
+      // Exercise the same pre-arm sequence without constructing a CAN transport.
+      wait_for_stick_inputs(false);
+      RCLCPP_INFO(get_logger(), "PASS neutral gamepad and upright IMU; hardware was not opened.");
+      validation_complete_ = true;
+      return;
+    }
     motor_manager_ = std::make_unique<MotorManager>(config_.motor_config_path);
     motor_names_ = motor_manager_->motor_names();
     motor_configs_ = motor_manager_->motor_configs();
@@ -1138,11 +1210,17 @@ public:
       throw std::runtime_error("Motor config is empty, nothing to deploy.");
     }
 
-    build_joint_index();
-    load_parallel_bindings();
-    load_direct_bindings();
+    if (!handoff) {
+      build_joint_index();
+      load_parallel_bindings();
+      load_direct_bindings();
+    }
 
-    if (config_.loop.enable_on_start) {
+    if (live) {
+      // Poll only. Require fresh neutral input AFTER the CAN warm-up.
+      warmup_startup_feedback();
+      wait_for_stick_inputs(true);
+    } else if (config_.loop.enable_on_start) {
       enable_motors_on_start();
     }
 
@@ -1165,7 +1243,7 @@ public:
     }
     transition_to_mode(config_.startup_mode, "startup");
 
-    initialize_policy_runtime();
+    if (!live) initialize_policy_runtime();
     lock_process_memory();
 
     stop_requested_ = false;
@@ -2165,6 +2243,14 @@ private:
     }
   }
 
+  std::optional<MotorConfig> lookup_motor_config(const std::string & name) const
+  {
+    for (const auto & motor : motor_configs_) {
+      if (motor.name == name) return motor;
+    }
+    return std::nullopt;
+  }
+
   void load_parallel_bindings()
   {
     parallel_bindings_.clear();
@@ -2201,8 +2287,8 @@ private:
         throw std::runtime_error("Parallel motor name is claimed more than once.");
       }
 
-      const auto motor_1_config = motor_manager_->motor_config(binding.motor_1_name);
-      const auto motor_2_config = motor_manager_->motor_config(binding.motor_2_name);
+      const auto motor_1_config = lookup_motor_config(binding.motor_1_name);
+      const auto motor_2_config = lookup_motor_config(binding.motor_2_name);
       if (!motor_1_config.has_value() || !motor_2_config.has_value()) {
         throw std::runtime_error("Failed to find motor config for parallel motor binding.");
       }
@@ -2250,7 +2336,7 @@ private:
 
       // The yaw actuator is named without an underscore on the physical bus.
       const std::string motor_name = joint_name == "waist_yaw" ? "waistyaw" : joint_name;
-      const auto mapped_motor_config = motor_manager_->motor_config(motor_name);
+      const auto mapped_motor_config = lookup_motor_config(motor_name);
       if (!mapped_motor_config.has_value()) {
         throw std::runtime_error(
                 "Failed to find motor config for direct joint '" + joint_name +
@@ -2265,6 +2351,139 @@ private:
           *mapped_motor_config
         });
     }
+  }
+
+  // Only called in the short-lived validation process. Exercise the real command
+  // builder with a stationary synthetic robot, without constructing any CAN driver.
+  void validate_stick_commands()
+  {
+    if (motor_manager_ || !get_parameter("validate_config_only").as_bool()) {
+      throw std::logic_error("Hardware must be absent during stick validation");
+    }
+    auto require = [](bool ok, const char * what) {
+      if (!ok) throw std::runtime_error(std::string("Stick offline check: ") + what);
+    };
+    config_.danc_shadow_mode = false;
+    fixed_hold_positions_ = fixed_transition_start_positions_ = config_.policy.default_joint_positions;
+    fixed_transition_start_time_ = SteadyClock::now() - std::chrono::seconds(5);
+    current_joint_state_.positions = fixed_hold_positions_;
+    current_joint_state_.velocities.assign(29, 0.0);
+    current_joint_state_.valid = true;
+    std::vector<MotorState> states;
+    auto fixed = build_commands_for_mode(Mode::kFixed, states);
+    require(fixed.size()==29, "fixed command count");
+    std::unordered_set<std::string> names;
+    for (const auto & cmd : fixed) {
+      require(names.insert(cmd.name).second && std::isfinite(cmd.command.position) &&
+        cmd.command.kp>0 && cmd.command.kd>=0, "fixed gains or motor name");
+      MotorState state;
+      state.name=cmd.name;
+      state.position=cmd.command.position;
+      state.status=jljwholebody_hardware::dm_motor::MotorStatus::kEnabled;
+      state.valid=true;
+      motor_names_.push_back(cmd.name);
+      states.push_back(state);
+    }
+    for (auto i : {4U, 10U}) {
+      const auto j=feedback_index_[i];
+      require(std::abs(latest_commanded_targets_.at(j)-fixed_hold_positions_.at(j)+.04)<1e-6,
+        "fixed pitch trim");
+    }
+    require(update_logical_state(states,true), "parallel feedback solve");
+    latest_imu_.orientation=tf2::Quaternion(0,0,0,1);
+    latest_imu_.valid=true;
+    latest_joy_.valid=true;
+    latest_joy_.axes.assign(8,0.F);
+    latest_joy_.buttons.assign(10,0);
+    latest_joy_.buttons[0]=1;
+    latest_joy_.axes[4]=1.F;
+    require(combo_pressed_fixed(latest_joy_), "A+LT");
+    latest_joy_.axes[4]=0;
+    latest_joy_.buttons[4]=1;
+    require(combo_pressed_passive(latest_joy_), "A+LB");
+    latest_joy_.buttons.assign(10,0);
+    require(config_.joystick.mode_switch.rb_button_index==5 &&
+            config_.joystick.mode_switch.danc_button_index==2, "RB+X");
+    current_mode_.store(Mode::kDanc);
+    ++danc_generation_;
+    danc_start_positions_=danc_targets_=current_joint_state_.positions;
+    danc_start_time_=SteadyClock::now()-std::chrono::milliseconds(500);
+    latest_joy_.stamp=latest_imu_.stamp=SteadyClock::now();
+    step_danc_once(SteadyClock::now());
+    // Isolate the pulse by holding the same target as the measured pose.
+    danc_targets_=danc_start_positions_;
+    for (auto & state : states) state.stamp=SteadyClock::now();
+    validate_policy_safety(Mode::kDanc, states, latest_imu_);
+    danc_start_time_=SteadyClock::now()-std::chrono::milliseconds(500);
+    const auto commands=build_commands_for_mode(Mode::kDanc,states);
+    require(commands.size()==29, "policy command count");
+    for (const auto & cmd : commands) {
+      require(names.erase(cmd.name)==1 && cmd.command.kp==0 && cmd.command.kd==0 &&
+        std::isfinite(cmd.command.torque), "MIT torque command");
+    }
+    for (auto i : {4U,10U}) {
+      const auto j=feedback_index_[i];
+      require(std::abs(latest_commanded_targets_[j]-danc_start_positions_[j]+.04)<.0001 &&
+        std::abs(latest_commanded_torques_[j]+4.8)<.02, "ankle takeover pulse");
+    }
+    // Reuse the ROS command mapping and ONNX history. This tests the input
+    // sequence on a static pose; the separate MuJoCo audit tests dynamics.
+    for (int t=1;t<1300;++t) {
+      latest_joy_.axes[1]=((t>=260 && t<550) || (t>=850 && t<1100)) ? -1.F : 0.F;
+      latest_joy_.stamp=latest_imu_.stamp=SteadyClock::now();
+      step_danc_once(SteadyClock::now());
+      if (t==255) require(std::string(stick_phase_)=="ready", "neutral arming");
+      if (t==400 || t==1000) require(std::string(stick_phase_)=="walk", "start or restart");
+      if (t==840 || t==1299) require(std::string(stick_phase_)=="ready_stopped", "stop");
+    }
+    // Fault injection runs only in this disposable node with synthetic samples.
+    const auto rejects = [&](auto check, const std::string & reason) {
+        try { check(); }
+        catch (const std::runtime_error & ex) {
+          if (std::string(ex.what()).find(reason)!=std::string::npos) return;
+          throw;
+        }
+        throw std::runtime_error("Missing stick safety rejection: " + reason);
+      };
+    auto refresh = [&]() {
+        latest_joy_.stamp=latest_imu_.stamp=SteadyClock::now();
+        for (auto & state : states) state.stamp=latest_imu_.stamp;
+      };
+    refresh();
+    latest_joy_.stamp-=std::chrono::seconds(1);
+    rejects([&](){step_danc_once(SteadyClock::now());}, "fresh joystick");
+    refresh();
+    latest_imu_.stamp-=std::chrono::seconds(1);
+    rejects([&](){step_danc_once(SteadyClock::now());}, "fresh IMU");
+    refresh();
+    states.front().stamp-=std::chrono::milliseconds(12);
+    rejects([&](){build_commands_for_mode(Mode::kDanc, states);}, "older than 10 ms");
+    refresh();
+    states.front().velocity=std::numeric_limits<float>::quiet_NaN();
+    rejects([&](){validate_policy_safety(Mode::kDanc,states,latest_imu_);}, "stale feedback");
+    states.front().velocity=0;
+    refresh();
+    latest_imu_.orientation=tf2::Quaternion(1,0,0,0);
+    rejects([&](){validate_policy_safety(Mode::kDanc,states,latest_imu_);}, "body tilt");
+    for (size_t stop=0; stop<=29; ++stop) {
+      size_t calls=0;
+      rejects([&](){guarded_stick_start([&](){return calls<stop;},[&](size_t){++calls;});},
+        "Stick startup interrupted");
+      require(calls==stop, "enable after cancellation");
+    }
+    size_t calls=0;
+    rejects([&](){
+      guarded_stick_start([](){return true;},[&](size_t n){
+        ++calls;
+        if (n==4) throw std::runtime_error("synthetic motor refusal");
+      });
+    }, "synthetic motor refusal");
+    require(calls==5, "partial enable retried");
+    RCLCPP_INFO(get_logger(), "PASS interrupted startup at 30 boundaries / partial enable failure");
+    RCLCPP_INFO(get_logger(), "PASS stale gamepad / stale IMU / delayed or invalid feedback / tilt");
+    RCLCPP_INFO(get_logger(), "PASS 22000 offline: 29 motors, fixed trim, takeover pulse, walk-stop-restart-stop");
+    config_.danc_shadow_mode=true;
+    current_mode_.store(Mode::kPassive);
   }
 
   void initialize_danc_policy()
@@ -2663,13 +2882,79 @@ private:
     return true;
   }
 
+  // Pre-arm only. No control thread, CAN transport or enable packet exists yet.
+  template<typename Check, typename Enable>
+  static void guarded_stick_start(Check permitted, Enable enable)
+  {
+    for (size_t axis = 0; axis < 29; ++axis) {
+      if (!permitted()) throw std::runtime_error("Stick startup interrupted before motor " + std::to_string(axis));
+      enable(axis);
+    }
+    if (!permitted()) throw std::runtime_error("Stick startup interrupted after enable");
+  }
+
+  void wait_for_stick_inputs(bool drive)
+  {
+    if (drive && (!motor_manager_ || motor_names_.size()!=29 ||
+        !get_parameter("stick_22000_live").as_bool() || !config_.loop.enable_on_start)) {
+      throw std::logic_error("Invalid live stick enable request");
+    }
+    RCLCPP_INFO(get_logger(), "Waiting up to 15 s for one neutral gamepad and one upright IMU");
+    const auto deadline = SteadyClock::now()+std::chrono::seconds(15);
+    auto since = SteadyClock::now();
+    rclcpp::executors::SingleThreadedExecutor preflight;
+    preflight.add_node(get_node_base_interface());
+    const auto permitted = [&]() {
+        if (!rclcpp::ok()) return false;
+        preflight.spin_some(std::chrono::milliseconds(3));
+        const auto now = SteadyClock::now();
+        const auto & joy = latest_joy_;
+        const auto & imu = latest_imu_;
+        return rclcpp::ok() && joy_sub_->get_publisher_count()==1 && imu_sub_->get_publisher_count()==1 &&
+          joy.valid && imu.valid && now-joy.stamp<=std::chrono::milliseconds(100) &&
+          now-imu.stamp<=std::chrono::milliseconds(40) &&
+          std::all_of(joy.axes.begin(),joy.axes.end(),[](float x){return std::abs(x)<.15F;}) &&
+          std::all_of(joy.buttons.begin(),joy.buttons.end(),[](int x){return x==0;}) &&
+          compute_projected_gravity(imu.orientation)[2]<=-.9961947F &&
+          std::hypot(imu.angular_velocity[0],imu.angular_velocity[1],imu.angular_velocity[2])<=.25;
+      };
+    while (rclcpp::ok() && SteadyClock::now()<deadline) {
+      if (!permitted()) {
+        since=SteadyClock::now();
+      } else if (SteadyClock::now()-since>=std::chrono::milliseconds(500)) {
+        // Never retry a partial enable. shutdown_runtime disables the group on any exception.
+        guarded_stick_start(permitted, [&](size_t axis) {
+            if (!drive) return;
+            enabled_by_node_=true;
+            const auto result=motor_manager_->enable_motor(
+              motor_names_.at(axis),std::chrono::milliseconds(config_.loop.lifecycle_timeout_ms));
+            if (!result.success) throw std::runtime_error("Enable failed: "+result.name+" "+result.message);
+          });
+        preflight.remove_node(get_node_base_interface());
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    throw std::runtime_error("No stable neutral gamepad / upright IMU interval; motor startup blocked");
+  }
+
   void on_joy(const sensor_msgs::msg::Joy::SharedPtr message)
   {
     JoySnapshot snapshot;
     snapshot.axes = message->axes;
     snapshot.buttons.assign(message->buttons.begin(), message->buttons.end());
     snapshot.stamp = SteadyClock::now();
-    snapshot.valid = true;
+    snapshot.valid = !stick_ || (snapshot.axes.size() >= 5 && snapshot.buttons.size() >= 6 &&
+      std::all_of(snapshot.axes.begin(), snapshot.axes.end(),
+        [](float x){return std::isfinite(x) && std::abs(x)<=1.001F;}));
+    if (stick_) {
+      const auto age=(now()-rclcpp::Time(message->header.stamp)).seconds();
+      snapshot.valid = snapshot.valid && age>=0 && age<=.1;
+    }
+    if (!snapshot.valid) {
+      snapshot.buttons.clear();
+      snapshot.axes.clear();
+    }
 
     std::lock_guard<std::mutex> lock(joy_mutex_);
     latest_joy_ = std::move(snapshot);
@@ -2694,12 +2979,20 @@ private:
       message->orientation.y,
       message->orientation.z,
       message->orientation.w);
-    if (raw_orientation.length2() < 1e-12) {
+    const double source_age=stick_ ? (now()-rclcpp::Time(message->header.stamp)).seconds() : 0.0;
+    if (source_age<0 || source_age>.04 || !std::isfinite(raw_orientation.length2()) || raw_orientation.length2() < 1e-12 ||
+        !std::isfinite(message->angular_velocity.x) || !std::isfinite(message->angular_velocity.y) ||
+        !std::isfinite(message->angular_velocity.z)) {
+      {
+        std::lock_guard<std::mutex> guard(imu_mutex_);
+        latest_imu_.valid = false;
+        filtered_imu_valid_ = false;
+      }
       RCLCPP_WARN_THROTTLE(
         get_logger(),
         *get_clock(),
         2000,
-        "Received near-zero IMU quaternion, skip this frame.");
+        "Invalid or stale IMU sample.");
       return;
     }
     raw_orientation.normalize();
@@ -2922,6 +3215,8 @@ private:
             to_steady_duration(config_.fixed_gains.transition_duration_s))
           {
             RCLCPP_WARN(get_logger(), "Enter fixed mode and wait for it to settle before danc.");
+          } else if (stick_ && std::abs(command_from_joy(joy)[0]) >= .15F) {
+            RCLCPP_WARN(get_logger(), "Center the stick and press RB+X again.");
           } else {
             transition_to_mode(Mode::kDanc, "joystick", Mode::kFixed);
           }
@@ -3736,7 +4031,8 @@ private:
     const auto now = SteadyClock::now();
     for (const auto & state : states) {
       const double age_s = std::chrono::duration<double>(now - state.stamp).count();
-      if (!state.valid || age_s > config_.loop.max_motor_feedback_age_s) {
+      if (!state.valid || !std::isfinite(state.position) || !std::isfinite(state.velocity) ||
+          !std::isfinite(state.torque) || age_s < 0 || age_s > config_.loop.max_motor_feedback_age_s) {
         throw std::runtime_error(
                 to_string(mode) + " safety: stale feedback for " + state.name + " age=" +
                 format_double(age_s, 4) + "s");
@@ -3846,7 +4142,7 @@ private:
           config_.stick_stand_pitch_rad != 0.0) {
         const double age = std::chrono::duration<double>(
           SteadyClock::now() - fixed_transition_start_time).count();
-        const double trim = config_.stick_stand_pitch_rad * smoothstep01(age / 0.2);
+        const double trim = jljwholebody_deploy::stick_stand_offset(age, config_.stick_stand_pitch_rad);
         if (desired_logical_targets != &fixed_transition_targets) {
           fixed_transition_targets = *desired_logical_targets;
         }

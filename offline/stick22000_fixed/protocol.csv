@@ -1,0 +1,1 @@
+case,roll_kd,pitch_kd,pd_ms,sensor_ms,target_ms,onset_s,duration_s,result,error,phase,tilt_deg,drift_cm,dx,restart_dx,right_motor_nm,left_motor_nm,waist_motor_nm,motor_cap_samples,target_clamps,fk_error_rad,ankle_cap_samples,rp,rr,lp,lr,wr,wp,direct_hits
