@@ -44,6 +44,7 @@
 #include "jljwholebody_deploy/supermimic_policy.hpp"
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/wholebody_policy.hpp"
 #include "jljwholebody_hardware/dm_motor_manager.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
@@ -903,6 +904,8 @@ struct DeploymentConfig
   std::string danc_joint_calibration_path;
   bool danc_use_loco_joint_coordinates {false};
   double danc_takeover_duration_s {1.0};
+  double stick_pitch_peak_rad {0.0};
+  double stick_stand_pitch_rad {0.0};
   bool danc_shadow_mode {true};
   TrajectoryConfig trajectory {};
   TrackingRecordingConfig recording {};
@@ -1670,6 +1673,16 @@ private:
           config_.config_path, danc["joint_calibration_path"].as<std::string>());
       }
       config_.danc_takeover_duration_s = read_required_yaml_double(danc, "takeover_duration_s");
+      config_.stick_stand_pitch_rad = danc["stick_stand_pitch_rad"].as<double>(0.0);
+      if (!std::isfinite(config_.stick_stand_pitch_rad) ||
+          std::abs(config_.stick_stand_pitch_rad) > 0.04) {
+        throw std::runtime_error("Invalid stick stand pitch");
+      }
+      config_.stick_pitch_peak_rad = danc["stick_pitch_peak_rad"].as<double>(0.0);
+      if (!std::isfinite(config_.stick_pitch_peak_rad) ||
+          std::abs(config_.stick_pitch_peak_rad) > 0.04) {
+        throw std::runtime_error("Invalid stick pitch compensation");
+      }
       config_.danc_shadow_mode = danc["shadow_mode"].as<bool>();
     }
 
@@ -2287,6 +2300,8 @@ private:
       }
       stick_ = std::make_unique<jljwholebody_deploy::Stick>(profile);
       compensate_ = profile["feedback_compensation"].as<bool>(false);
+      if ((config_.stick_pitch_peak_rad != 0.0 || config_.stick_stand_pitch_rad != 0.0) && !compensate_)
+        throw std::runtime_error("Stick pitch compensation needs validated feedback mapping");
       if (compensate_) {
         if (config_.loop.control_rate_hz != 500.0 || profile["joints"].size()!=29)
           throw std::runtime_error("Stick feedback needs 500 Hz and 29 axes");
@@ -3826,6 +3841,21 @@ private:
       } else {
         desired_logical_targets = &fixed_hold_positions_;
       }
+      // Only the explicitly selected stick profile may trim the fixed target.
+      if (mode == Mode::kFixed && stick_ && compensate_ && !config_.danc_shadow_mode &&
+          config_.stick_stand_pitch_rad != 0.0) {
+        const double age = std::chrono::duration<double>(
+          SteadyClock::now() - fixed_transition_start_time).count();
+        const double trim = config_.stick_stand_pitch_rad * smoothstep01(age / 0.2);
+        if (desired_logical_targets != &fixed_transition_targets) {
+          fixed_transition_targets = *desired_logical_targets;
+        }
+        for (const auto i : {4U, 10U}) {
+          const auto j = feedback_index_[i];
+          fixed_transition_targets.at(j) += danc_policy_->hardware_joint(j).direction * trim;
+        }
+        desired_logical_targets = &fixed_transition_targets;
+      }
     } else if (mode == Mode::kLoco && config_.policy.shadow_mode) {
       desired_logical_targets = &logical_state.positions;
     } else if (mode == Mode::kLoco || danc_driving) {
@@ -3837,6 +3867,14 @@ private:
           policy_transition_start_positions,
           policy_targets,
           smoothstep01(elapsed_s / takeover_duration_s));
+        if (danc_driving && stick_ && compensate_ && config_.stick_pitch_peak_rad != 0.0) {
+          const double delta = jljwholebody_deploy::stick_takeover_offset(
+            elapsed_s, takeover_duration_s, config_.stick_pitch_peak_rad);
+          for (const auto i : {4U, 10U}) {
+            const auto j = feedback_index_[i];
+            fixed_transition_targets.at(j) += danc_policy_->hardware_joint(j).direction * delta;
+          }
+        }
         desired_logical_targets = &fixed_transition_targets;
       } else {
         desired_logical_targets = &policy_targets;

@@ -1,3 +1,7 @@
+## 手柄版 22000 步（离线候选）
+
+先执行 `bash offline/stick22000_fixed/restore.sh`，再按[专用部署与验收说明](offline/stick22000_fixed/README.md)检查。下方原版配置不能代替专用配置。
+
 # JLJ Wholebody
 
 JLJ 全身机器人 ROS 2 Humble 工作空间。项目包含机器人模型、DM 电机通信、

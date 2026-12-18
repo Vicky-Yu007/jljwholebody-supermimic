@@ -1,0 +1,328 @@
+{
+  "feedback_compensation": true,
+  "schema_version": 2,
+  "fps": 50,
+  "frame_count": 2300,
+  "joints": [
+    {
+      "name": "right_hip_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "right_hip_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "right_hip_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "right_knee",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 220.0,
+      "kd": 4.5,
+      "effort_limit": 120
+    },
+    {
+      "name": "right_ankle_pitch",
+      "default_position": 0.0,
+      "lower": -0.6,
+      "upper": 0.35,
+      "kp": 120.0,
+      "kd": 2.5,
+      "effort_limit": 40
+    },
+    {
+      "name": "right_ankle_roll",
+      "default_position": 0.0,
+      "lower": -0.2,
+      "upper": 0.2,
+      "kp": 120.0,
+      "kd": 1.25,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_hip_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "left_hip_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "left_hip_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 180.0,
+      "kd": 3.0,
+      "effort_limit": 120
+    },
+    {
+      "name": "left_knee",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 220.0,
+      "kd": 4.5,
+      "effort_limit": 120
+    },
+    {
+      "name": "left_ankle_pitch",
+      "default_position": 0.0,
+      "lower": -0.6,
+      "upper": 0.35,
+      "kp": 120.0,
+      "kd": 2.5,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_ankle_roll",
+      "default_position": 0.0,
+      "lower": -0.2,
+      "upper": 0.2,
+      "kp": 120.0,
+      "kd": 1.25,
+      "effort_limit": 40
+    },
+    {
+      "name": "waist_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "waist_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "waist_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_shoulder_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_shoulder_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_shoulder_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_elbow",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "left_wrist_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    },
+    {
+      "name": "left_wrist_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    },
+    {
+      "name": "left_wrist_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    },
+    {
+      "name": "right_shoulder_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "right_shoulder_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "right_shoulder_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "right_elbow",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 80.0,
+      "kd": 1.8,
+      "effort_limit": 40
+    },
+    {
+      "name": "right_wrist_yaw",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    },
+    {
+      "name": "right_wrist_roll",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    },
+    {
+      "name": "right_wrist_pitch",
+      "default_position": 0.0,
+      "lower": -1.57,
+      "upper": 1.57,
+      "kp": 20.0,
+      "kd": 0.8,
+      "effort_limit": 12
+    }
+  ],
+  "action_scale": 0.18,
+  "raw_action_clip": 5.0,
+  "source_sha256": {
+    "ckpt_0022000.pt": "a68495ffcaef5b0cea92a0be7361a2e424f133b1a73f7149ddfb813954a1b744",
+    "walk.npz": "d18a17b08ef7c8572219e4be1a19b8683ebc9b6fe3b13ea174bf86dc70763d0e",
+    "A00_robot_mujoco.xml": "6c3ce9b800bc7229cd1187df7bebff0553ad5b461b5b6e79578de4e9057557c5",
+    "stop_left_support.npz": "642105f5ed1a365796bd93e36b5ebbd869ce5efff4fa06d9f35a4e166c42fa88",
+    "stop_double_support.npz": "3e2751f10c96a60f2285c915ebf2df8dafef55dbe6e89fea55d05248d80c5766",
+    "stop_right_support.npz": "34dfddb605ca3e9caa50667b3136fb9e131699c0a6822b97ea8ab7a1b480ac5d",
+    "stop_loop_double_support.npz": "4f7dc7f1d1d1f51ee8b8088cad8f9ea6ec2fe0ccc25deabcfaaa8fdcfa4194ef",
+    "stop_loop_mid.npz": "05a2f4360a8688ed9e491ec851a1deff4d6f3901f2606d7b2733bb6e048e538c",
+    "stop_loop_late.npz": "36dd3f024f76f4ff2d5ce6e15382729714ca812c96a8e741b3035e2d8ab49eab"
+  },
+  "controller": "stick_v1",
+  "walk_frames": 1157,
+  "stops": [
+    {
+      "name": "stop_left_support",
+      "join": 423,
+      "begin": 1157,
+      "end": 1249,
+      "restart": 1250
+    },
+    {
+      "name": "stop_double_support",
+      "join": 443,
+      "begin": 1350,
+      "end": 1435,
+      "restart": 1436
+    },
+    {
+      "name": "stop_right_support",
+      "join": 471,
+      "begin": 1536,
+      "end": 1641,
+      "restart": 1642
+    },
+    {
+      "name": "stop_loop_double_support",
+      "join": 499,
+      "begin": 1742,
+      "end": 1827,
+      "restart": 1828
+    },
+    {
+      "name": "stop_loop_mid",
+      "join": 454,
+      "begin": 1928,
+      "end": 2013,
+      "restart": 2014
+    },
+    {
+      "name": "stop_loop_late",
+      "join": 515,
+      "begin": 2114,
+      "end": 2199,
+      "restart": 2200
+    }
+  ]
+}
