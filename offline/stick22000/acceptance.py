@@ -1,0 +1,88 @@
+from feedback import Feedback
+import sys
+from candidate import *
+cap=cap.astype(float)
+import os
+import yaml
+motors={v['name']:v for v in yaml.safe_load(open(Path(__file__).with_name('motor_candidate.yaml')))['motors']}
+for i,j in enumerate(joints):
+ if i in (4,5,10,11,13,14):continue
+ motor=motors['waistyaw' if i==12 else j['name']]
+ cap[i]=min(cap[i],motor['max_output_torque'],{'8009P':30,'4340':28,'4340P':28,'4310':10,'10010':120}[motor['model']])
+ lo[i]=max(lo[i],motor.get('lower_position_limit',lo[i]));hi[i]=min(hi[i],motor.get('upper_position_limit',hi[i]))
+for i in ('left','right'):
+ for n in (1,2):assert motors[f'{i}_ankle_parallel_{n}']['max_output_torque']==40
+for n in (1,2):assert motors[f'waist_motor{n}']['max_output_torque']==54
+assert [joints[i]['name'] for i in (4,5,10,11,14,13)]==['right_ankle_pitch','right_ankle_roll','left_ankle_pitch','left_ankle_roll','waist_pitch','waist_roll']
+lib=ct.CDLL('./mit.so')
+assert lib.setup()==0
+vec=np.ctypeslib.ndpointer(np.float64,ndim=1,flags='C_CONTIGUOUS')
+lib.step.argtypes=[vec]*8
+direct=[j for j in range(29) if j not in (4,5,10,11,13,14)]
+def trial(args):
+ name,roll,pitch,feedback,lag,onset=args
+ for j in range(15,29):
+  kp[j]=joints[j]['kp']*arm;kd[j]=joints[j]['kd']*arm
+ kd[[5,11]]=roll;kd[[4,10]]=pitch
+ scenario=next((a for a in SCENARIOS if a[0]==name),None)
+ a,b,rate,side=next((x[1:] for x in CASES if x[0]==name),(0,0,0,0))
+ sd=td=imu=enc=gyro=0
+ if scenario:_,a,b,sd,td,imu,enc,gyro=scenario
+ pattern=Perturb().pattern
+ d=mj.MjData(m);d.qpos[:]=q;d.qpos[:7]=pitched_root_pose(m,q,a,b)[0];d.qvel[4]=rate;mj.mj_forward(m,d)
+ compensator = Feedback(feedback,roll,m,d)
+ e=Native(Path.cwd(),1);e.reset()
+ requested=np.zeros(29)
+ stat=np.zeros(94);tau=np.zeros(29);r=np.empty(9);states=[];targets=[];buf=[];direct_hits=0;speed=[];tilt=[];x=[];error=0;drift=0;phase=''
+ for t in range(1850):
+  if t==550:d.qvel[1]+=side
+  mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
+  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9]])
+  if t:
+   if feedback:obs[:29],obs[29:58]=buf[max(0,len(buf)-feedback)]
+   for j in (4,5,10,11,13,14):obs[j]=stat[7+j];obs[j+29]=stat[36+j]
+  states.append(obs)
+  if t>=onset and lag:sd=max(0,-lag);td=max(0,lag)
+  state=states[max(0,t-sd)].copy()
+  angle=math.radians(imu);c,s=math.cos(angle),math.sin(angle)
+  state[61],state[63]=state[61]*c-state[63]*s,state[61]*s+state[63]*c
+  state[59]+=gyro;state[:29]+=pattern*math.radians(enc)
+  y,p,_=e.infer(state[None],250<=t<850 or 1150<=t<1550);phase=p[0]
+  targets.append(y[0]);target=targets[max(0,t-td)]
+  for sub in range(10):
+   u=min(1,(10*t+sub)/500);val=q[7:]+u*u*(3-2*u)*(target-q[7:]) if u<1 else target
+   buf.append((d.qpos[7:].copy(),d.qvel[6:].copy()))
+   pos,vel=buf[max(0,len(buf)-1-feedback)]
+   pos,vel = compensator.correct(pos,vel)
+   requested=np.maximum(requested,abs(kp*(np.clip(val,lo,hi)-pos)-kd*vel))
+   error=lib.step(pos,vel,np.clip(val,lo,hi),kp,kd,cap,tau,stat)
+   if error or not np.isfinite(tau).all():error=error or 99;break
+   direct_hits+=np.count_nonzero(abs(tau[direct])>=cap[direct]-.031)
+   compensator.record(tau)
+   d.ctrl[:]=tau[ids];mj.mj_step(m,d)
+   if d.qpos[2]<.4 or not np.isfinite(d.qpos).all():error=98;break
+  if error or tilt[-1]>50:break
+  x.append(d.qpos[0]);speed.append(np.linalg.norm(d.qvel[:2]))
+  if t<100:drift=max(drift,np.linalg.norm(d.qpos[:2]-q[:2]))
+ e.close()
+ dx=lambda i,j:x[j]-x[i] if len(x)>j else float('nan')
+ ok=len(x)==1850 and dx(249,549)>.3 and dx(549,849)>.5 and dx(1149,1549)>.3 and max(speed[1125:1150]+speed[-25:])<.03 and max(speed[225:250])<.05 and max(tilt[225:250])<5
+ row=[name,roll,pitch,feedback*2,sd*20,td*20,onset/50,len(x)/50,'pass' if ok else 'fail',error,phase,max(tilt),drift*100,dx(249,849),dx(1149,1549),*stat[:7],*stat[[69,70,75,76,78,79]],direct_hits,max(requested[1],requested[7]),max(requested[3],requested[9])]
+ return [round(float(z),5) if isinstance(z,(float,np.floating)) else z for z in row]
+for j in (4,10):m.jnt_range[j+1]=[-.5,.3]
+m.jnt_range[14]=[-.2,.2];m.jnt_range[15]=[-.5,.5]
+# Offline only. Never write the motor driver YAML or a hardware command.
+profile=json.loads(Path(__file__).with_name('training_limits.json').read_text())
+assert profile['simulation_only'] is True
+limits=np.array([profile['logical_joint_nm'][j['name']] for j in joints],float)
+assert np.array_equal(limits,[j['effort_limit'] for j in joints])
+deployed=cap.copy()
+
+arm=1
+kd[12:15] = 5.0
+if __name__=='__main__':
+ tests=[(a[0],1.25,2.5,0,0,0) for a in CASES+SCENARIOS]+[('fixed',1.25,2.5,f,0,0) for f in range(1,6)]+[('fixed',1.25,2.5,0,l,500) for l in [-3,3]]+[('fixed',2.5,2.5,0,0,0)]
+ with mp.get_context("fork").Pool(3) as pool:
+  w=csv.writer(sys.stdout)
+  w.writerow(next(csv.reader(open("protocol.csv")))+["hip_roll_request_abs_nm","knee_request_abs_nm"])
+  for row in pool.imap(trial,tests):w.writerow(row);sys.stdout.flush()
