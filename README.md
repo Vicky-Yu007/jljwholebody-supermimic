@@ -2,7 +2,7 @@
 
 **直接克隆[本仓库](https://github.com/Vicky-Yu007/jljwholebody-supermimic)即可获得 22000 步手柄版。** 无需切换分支，也无需另找训练仓库、权重或参考动作。部署用的 ONNX、六份权重分卷、2300 帧参考和控制配置都在仓库里。构建时自动合并权重并校验。
 
-左杆前推直走，松杆收步，停稳后可再次前推。当前不支持转向、后退或连续调速。**本版通过了离线软件检查和指定的 MuJoCo 测试，尚未通过实机验收。** 首次接管只观察站立，不推杆。
+左杆前推直走，松杆收步，停稳后可再次前推。当前不支持转向、后退或连续调速。**本版通过了离线软件检查和指定的 MuJoCo 测试，尚未通过实机验收。** 首次接管只观察站立，不推杆。**旧版用户应在新目录重新构建并完成预检。** 本次修正在 C++ 控制和反馈补偿中，单独复制同一份 22000 步 ONNX 不会更新控制。
 
 | 现在要做什么 | 从哪里开始 |
 |---|---|
@@ -77,13 +77,13 @@ bash tools/build_stick.sh
 bash src/jljwholebody_bringup/scripts/build_cannelloni.sh
 bash tools/stick_22000.sh --check
 bash tools/stick_22000.sh --launch-check
-(cd offline/stick22000_fixed && python3 report_handoff.py)
+(cd offline/stick22000_fixed && python3 report_handoff.py && python3 report_stand30.py && python3 report_stand30.py --long-pause)
 ```
 
 - 构建应完成 5 个 ROS 包和 Cannelloni 网桥。若权重合并或校验失败，请重新用空目录克隆，勿混用旧文件。
 - `--check` 核对配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。合成输入有一项故意等待 15 秒以测试拒绝使能。
 - `--launch-check` 通过实际 ROS launch 加载节点。核对 `stick_22000`、`2300 frames at 50 Hz`、`shadow=true`、`hardware was not opened` 和进程正常退出。另一个 490 维 ONNX 属于保留的 loco。手柄策略为 930 维历史、680 维参考、29 维输出。
-- 最后一行只复核仓库内的三份结果表，应为 44/44、44/44、18/18。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
+- 最后一行只复核仓库内的五份结果表，应为 44/44、44/44、18/18、33/33、3/3。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
 
 <a name="inputs"></a>
 
@@ -91,7 +91,7 @@ bash tools/stick_22000.sh --launch-check
 
 1. 确保机器人有独立防跌支撑、硬件急停和现场监护。先断开电机动力，按实验室流程验证急停。确认没有旧 deploy、真实 bringup、ros2_control 或其他进程占用总线、手柄和 IMU。
 2. 按[电机配置](src/jljwholebody_deploy/config/motors_22000.yaml)逐轴核对型号、CAN 通道、ID、方向、零位和固件 MIT 编码范围。尤其确认四个 4340 踝电机的配置为速度 ±10 rad/s、力矩 ±40 N·m，腰部并联电机 MIT 力矩为 ±30 N·m。**额定或峰值力矩不能证明固件编码量程相同。** 量程不符会改变指令和反馈，未核实时不要使能。
-3. 确认两脚着地时的机身水平、IMU 安装方向、角速度单位和轴符号。用 `ls -l /dev/input/by-id/*event-joystick` 和 `ls -l /dev/serial/by-id/` 核对设备身份和权限。`/dev/dm_imu` 是实验室别名，[示例 udev 规则](src/dm_imu/config/99-dm-imu.rules)只匹配特定序列号，构建不会自动安装。若无此别名，下面终端 B 和第 3 节的实机命令都要换成同一个已核实的 IMU 路径。驱动启动时会向该串口发送配置指令。
+3. 在水平地面确认两脚贴地、机身水平、IMU 安装方向、角速度单位和轴符号。用 `ls -l /dev/input/by-id/*event-joystick` 和 `ls -l /dev/serial/by-id/` 核对设备身份和权限。`/dev/dm_imu` 是实验室别名，[示例 udev 规则](src/dm_imu/config/99-dm-imu.rules)只匹配特定序列号，构建不会自动安装。若无此别名，下面终端 B 和第 3 节的实机命令都要换成同一个已核实的 IMU 路径。驱动启动时会向该串口发送配置指令。
 
 下列终端都要先运行公共环境命令。核对手柄和 IMU 时使用 A、B、C 三个终端。
 
@@ -205,14 +205,21 @@ ros2 bag record /joy /imu/data /deploy/joint_states /deploy/mode /deploy/status 
 | 5. **松杆回中并保持** | 前进量低于 0.15 请求收步，可能先等 `stop_queued`，再到 `braking`、`stopped`。等到 `ready_stopped` 才能再次推杆。 |
 | 6. 再次前推并保持 | `restart_transfer` 过渡约 2 秒，再进入 `walk`。无需再次按 RB + X。 |
 
+### 先确认接管与长站
+
+在防跌保护下，切入后先回中观察 30 秒。[33 组长站测试](offline/stick22000_fixed/README.md)均完成两次起停，但叠加偏差和延迟时，切入后头两秒的最大平面位移仍达 38.5 cm。请留出移动空间。30 秒是现场测试的观察时长，正常起步由就绪状态决定。首次站立补偿会在就绪后逐渐稳定髋膝，推杆后用 0.6 秒退出。再次停稳后沿用收步姿态。俯仰修正以平地双脚贴地为前提。左右腿推算结果一致也不能证明两脚都受力，坡面、单脚悬空或防跌装置提起机身时不要推杆。
+
+观察 `/deploy/status` 的 `stick_pitch_bias_deg` 和 `stick_feedback_ms`。前者是加在策略观测上的俯仰补偿量，最大绝对值为 2°，收步时逐渐退出。后者是两腿 12 个电机反馈中最短的接收后等待时间，用于判断是否整组腿部反馈都晚到。它不包含接收前的链路延迟。任一电机反馈超出 10 ms 的保护仍独立生效。接管期间发现持续摆动、脚底滑动或姿态异常，按现场规程中止。
+
 ### 按了没反应，先看当前状态
 
 - 仍为 `fixed` 时，确认过渡已结束、左杆已回中、手柄数据在更新。松开所有按键再按一次 RB + X。一直按住不会在等待结束后自动切换。
 - 停在 `standing` 或 `stopped` 时，保持回中并检查 IMU 和关节速度。就绪要求倾角约 5° 以内、机身角速度不超过 0.25 rad/s、各关节速度绝对值不超过 0.20 rad/s。
+- 检查 `stick_gate`。`settling` 表示等待稳定，`neutral_required` 表示需要回中，`tilt`、`gyro`、`joint_speed` 分别表示原始倾角、机身角速度或关节速度超出起步条件。保持回中，检查支撑、传感器和姿态，勿用偏置或改限值强行起步。
 - 起步准备的前约 0.8 秒就松杆会取消起步，回到 `standing` 后等 `ready`。在 `restart_transfer` 中松杆并保持回中，过渡结束也会回到 `standing`。状态每秒发布一次，短暂阶段可能看不到。
 - 在 `stop_queued` 阶段重新前推会取消排队收步。要停就保持回中。出现故障并转入 `passive` 时仍可能有电机输出，按现场规程中止并检查，勿反复切换。
 
-**松杆会继续走一段，不能当急停。** 18 个指定松杆场景首次确认停稳用时 2.40–2.94 秒，最远净移约 28 cm。其他起步相位单等制动入口就可能达 3.74 秒，28 cm 不能作为安全距离。出现后仰、蹬地、异常振荡、反馈中断或失控时，按现场急停与防跌规程中止。A + LB 进入 passive 会降低支撑，不能代替硬件急停。
+**松杆会继续走一段，不能当急停。** 18 个指定松杆场景首次确认停稳用时 2.40–2.94 秒，最远净移约 28 cm。33 组长站压力测试中，首次松杆到重新就绪最长 4.54 秒。其他起步相位单等制动入口就可能达 3.74 秒。上述数据不能作为安全距离。出现后仰、蹬地、异常振荡、反馈中断或失控时，按现场急停与防跌规程中止。A + LB 进入 passive 会降低支撑，不能代替硬件急停。
 
 ## 5. 退出和故障定位
 

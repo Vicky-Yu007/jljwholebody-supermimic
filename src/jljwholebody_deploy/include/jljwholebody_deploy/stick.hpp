@@ -1,9 +1,12 @@
 #pragma once
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
+#include "stick_attitude.hpp"
 
 namespace jljwholebody_deploy {
 class Stick {
@@ -12,7 +15,14 @@ class Stick {
   int tick_=0, quiet_=0, frame_=0, chosen_=-1, cut_=0, cursor_=0;
   bool held_=false, armed_=false;
   enum State { Standing, Walking, Braking, Stopped, Transfer } state_=Standing;
+  std::array<double,8> anchor_{}, correction_{};
+  unsigned fade_=30;
+  unsigned idle_ticks_=0;
+  StickAttitude attitude_;
+  bool started_=false;
+  double lead_=0.;
 public:
+  const char *gate="settling";
   const char *phase="standing";
   explicit Stick(const YAML::Node &p) {
     int n=p["frame_count"].as<int>();
@@ -32,8 +42,73 @@ public:
     if(stops_.size()!=6 || next!=n) throw std::runtime_error("Incomplete stick goals");
   }
   void reset() {
-    tick_=quiet_=frame_=cursor_=0;
+    tick_=quiet_=frame_=cursor_=0; idle_ticks_=0; fade_=30; gate="settling";
+    attitude_={}; started_=false; lead_=0.;
     chosen_=-1; held_=armed_=false; state_=Standing; phase="standing";
+  }
+  // Pass copies into ONNX only. Raw gravity and velocities have already
+  // gone through step(), and the motor PD loop gets its own feedback.
+  template<class Policy>
+  void prepare_observation(double *q, const double *v, const std::array<float,3> &omega,
+      std::array<float,3> &g, double feedback_ms, const Policy &policy) {
+    const bool steady=!started_ && state_==Standing && tick_>=200 && quiet_>0;
+    attitude_.update(steady, armed_, state_==Braking || state_==Stopped, q, g, policy);
+    if (state_==Walking) started_=true;
+    if (!started_) return;
+    const double lag=std::clamp((feedback_ms-6.)/4.,0.,1.);
+    lead_+=std::clamp(lag-lead_,-.1,.1);
+    if (!lead_) return;
+    for (int i=0;i<12;++i) {
+      const auto &joint=policy.policy_joint(i);
+      const auto j=joint.hardware_index;
+      q[j]=std::clamp(q[j]+std::clamp(.015*lead_*v[j],-.10,.10),joint.lower,joint.upper);
+    }
+    const auto raw=g;
+    for (int i=0; i<3; ++i) {
+      const int j=(i+1)%3, k=(i+2)%3;
+      g[i]-=.04*lead_*(omega[j]*raw[k]-omega[k]*raw[j]);
+    }
+    const double norm=std::hypot(g[0],g[1],g[2]);
+    if (!std::isfinite(norm) || norm<.5) throw std::runtime_error("Invalid gravity");
+    for (auto &x:g) x/=norm;
+  }
+  double pitch_bias_rad() const { return attitude_.applied(); }
+  // Anchor lateral hips to the settled measured stance. For hip pitch and
+  // knees keep part of the settled PD target (including load support).
+  // Leave ankles free. Fade out before the first swing without changing
+  // the arming measurements or the ONNX action history.
+  template<class Policy>
+  void compensate_idle(double *target, const double *position, const Policy &policy) {
+    constexpr std::array<unsigned,8> legs{1,2,7,8,0,3,6,9};
+    const std::string_view status(phase);
+    // Stop clips end in different load-bearing poses. Holding the initial
+    // standing reference there can re-excite sway during a long pause.
+    const bool idle=status=="standing" || status=="ready";
+    if (!idle) idle_ticks_=0;
+    const bool capture=idle && idle_ticks_==250 && armed_;
+    if (idle && (idle_ticks_!=250 || capture))
+      idle_ticks_=std::min(idle_ticks_+1,301U);
+    const bool hold=idle_ticks_>250;
+    if (!hold && fade_>=30) return;
+
+    if (hold) fade_=0;
+    else ++fade_;
+    const double u=fade_/30.;
+    for (std::size_t i=0;i<legs.size();++i) {
+      const auto &joint=policy.policy_joint(legs[i]);
+      const auto j=joint.hardware_index;
+      if (!std::isfinite(target[j]) || !std::isfinite(position[j]))
+        throw std::runtime_error("Invalid idle posture");
+      const bool lateral=i<4;
+      if (capture) anchor_[i]=lateral ? position[j] : target[j];
+      if (hold) {
+        const double mix=lateral ? .95*std::min(1.,(idle_ticks_-251)/25.) :
+                                   .65*(idle_ticks_-251)/50.;
+        const double bound=lateral ? .12 : .08;
+        correction_[i]=std::clamp(mix*(anchor_[i]-target[j]),-bound,bound);
+      }
+      target[j]=std::clamp(target[j]+(1-u*u*(3-2*u))*correction_[i],joint.lower,joint.upper);
+    }
   }
   static float max_speed(const double *velocity, std::size_t count) {
     if (count != 29) throw std::runtime_error("Expected 29 joint speeds");
@@ -48,11 +123,18 @@ public:
     if(!std::isfinite(axis) || !std::isfinite(gravity_z) || !std::isfinite(angular_speed) || !std::isfinite(joint_speed))
       throw std::runtime_error("Invalid stick or IMU input");
     // Require a stable neutral interval and a new forward edge after takeover.
+    gate="none";
     if(state_==Standing || state_==Stopped) {
-      if(gravity_z > -0.9961947f || angular_speed>.25f || joint_speed>.20f) {armed_=false; quiet_=0;}
+      const bool tilted=gravity_z > -0.9961947f;
+      if(tilted || angular_speed>.25f || joint_speed>.20f) {
+        gate=tilted ? "tilt" : angular_speed>.25f ? "gyro" : "joint_speed";
+        armed_=false; quiet_=0;
+      }
       else if(std::abs(axis)<.15f) {quiet_=std::min(25,quiet_+1);}
       else if(!armed_) quiet_=0;
       if(tick_>=249 && quiet_>=25 && std::abs(axis)<.15f) armed_=true;
+      if (!armed_ && std::string_view(gate)=="none")
+        gate=std::abs(axis)<.15f ? "settling" : "neutral_required";
     }
     ++tick_;
     held_ = armed_ && axis >= (held_ ? .15f : .35f);

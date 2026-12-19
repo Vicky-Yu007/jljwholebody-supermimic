@@ -1,4 +1,3 @@
-from feedback import Feedback
 import sys
 from candidate import *
 cap=cap.astype(float)
@@ -17,7 +16,8 @@ assert [joints[i]['name'] for i in (4,5,10,11,14,13)]==['right_ankle_pitch','rig
 lib=ct.CDLL('./mit.so')
 assert lib.setup()==0
 vec=np.ctypeslib.ndpointer(np.float64,ndim=1,flags='C_CONTIGUOUS')
-lib.step.argtypes=[vec]*11
+lib.step.argtypes=[vec]*9+[ct.c_uint]
+lib.reset_observer.restype=None
 direct=[j for j in range(29) if j not in (4,5,10,11,13,14)]
 offset=ct.CDLL("./takeover.so").offset
 offset.argtypes=[ct.c_double]*3
@@ -31,15 +31,20 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
  a,b,rate,side=next((x[1:] for x in CASES if x[0]==name),(0,0,0,0))
  sd=td=imu=enc=gyro=0
  if scenario:_,a,b,sd,td,imu,enc,gyro=scenario
+ long_run=hasattr(release_test,"setting")
+ if long_run:
+  sd,td,imu=release_test.setting
  pattern=Perturb().pattern
  d=mj.MjData(m);d.qpos[:]=q;d.qpos[:7]=pitched_root_pose(m,q,a,b)[0];d.qvel[4]=rate;mj.mj_forward(m,d)
  if initial is not None:d=initial
  origin=d.qpos.copy()
- compensator = Feedback(feedback,roll,m,d)
- e=Native(Path.cwd(),1);e.reset()
+ assert 0<=feedback<=5 and m.opt.timestep==.002
+ lib.reset_observer()
+ e=Native(Path.cwd(),1);e.reset();e.feedback_ms=2*feedback
  commanded=np.zeros(29);requested=np.zeros(29)
  stat=np.zeros(94);tau=np.zeros(29);r=np.empty(9);states=[];targets=[];buf=[];direct_hits=0;speed=[];tilt=[];x=[];error=0;drift=0;phase=''
- for t in range((100 if screen else 1850) if viewer is None else 10**9):
+ ticks=getattr(release_test,"ticks",1850)
+ for t in range((100 if screen else ticks) if viewer is None else 10**9):
   if t==550:d.qvel[1]+=side
   mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
   obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9]])
@@ -60,6 +65,7 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
   y,p,frames=e.infer(state[None],axis);phase=p[0]
   if release_test is not None:
    release_test.observe(t,phase,d,frames[0])
+   if long_run and t==ticks-1:break
   if viewer is not None and viewer.draw(d,t,phase):break
   targets.append(y[0]);target=targets[max(0,len(targets)-1-td)]
   for sub in range(10):
@@ -67,18 +73,19 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
    if elapsed<duration:val[[4,10]]+=offset(elapsed,duration,peak)
    buf.append((d.qpos[7:].copy(),d.qvel[6:].copy()))
    pos,vel=buf[max(0,len(buf)-1-feedback)]
-   pq,pv = compensator.correct(pos,vel)
    requested=np.maximum(requested,abs(kp*(np.clip(val,lo,hi)-pos)-kd*vel))
-   error=lib.step(pos,vel,np.clip(val,lo,hi),kp,kd,cap,tau,stat,commanded,pq-pos,pv-vel)
+   error=lib.step(pos,vel,np.clip(val,lo,hi),kp,kd,cap,tau,stat,commanded,feedback)
    if error or not np.isfinite(tau).all():error=error or 99;break
    direct_hits+=np.count_nonzero(abs(tau[direct])>=cap[direct]-.031)
-   compensator.record(commanded)
    d.ctrl[:]=tau[ids];mj.mj_step(m,d)
    if d.qpos[2]<.4 or not np.isfinite(d.qpos).all():error=98;break
   if error or tilt[-1]>50:break
   x.append(d.qpos[0]);speed.append(np.linalg.norm(d.qvel[:2]))
   if t<100:drift=max(drift,np.linalg.norm(d.qpos[:2]-origin[:2]))
  e.close()
+ if long_run:
+  release_test.finish(error,stat,direct_hits)
+  return
  metrics=[len(x)*.02,max(tilt[:100]),drift*100,error]
  if screen:return metrics
  if viewer is not None:return

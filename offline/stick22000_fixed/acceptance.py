@@ -1,4 +1,3 @@
-from feedback import Feedback
 import sys
 from candidate import *
 cap=cap.astype(float)
@@ -17,7 +16,8 @@ assert [joints[i]['name'] for i in (4,5,10,11,14,13)]==['right_ankle_pitch','rig
 lib=ct.CDLL('./mit.so')
 assert lib.setup()==0
 vec=np.ctypeslib.ndpointer(np.float64,ndim=1,flags='C_CONTIGUOUS')
-lib.step.argtypes=[vec]*11
+lib.step.argtypes=[vec]*9+[ct.c_uint]
+lib.reset_observer.restype=None
 direct=[j for j in range(29) if j not in (4,5,10,11,13,14)]
 def trial(args, viewer=None, initial=None):
  name,roll,pitch,feedback,lag,onset=args
@@ -32,8 +32,9 @@ def trial(args, viewer=None, initial=None):
  d=mj.MjData(m);d.qpos[:]=q;d.qpos[:7]=pitched_root_pose(m,q,a,b)[0];d.qvel[4]=rate;mj.mj_forward(m,d)
  if initial is not None:d=initial
  origin=d.qpos.copy()
- compensator = Feedback(feedback,roll,m,d)
- e=Native(Path.cwd(),1);e.reset()
+ assert 0<=feedback<=5 and m.opt.timestep==.002
+ lib.reset_observer()
+ e=Native(Path.cwd(),1);e.reset();e.feedback_ms=2*feedback
  commanded=np.zeros(29);requested=np.zeros(29)
  stat=np.zeros(94);tau=np.zeros(29);r=np.empty(9);states=[];targets=[];buf=[];direct_hits=0;speed=[];tilt=[];x=[];error=0;drift=0;phase=''
  for t in range(1850 if viewer is None else 10**9):
@@ -59,12 +60,10 @@ def trial(args, viewer=None, initial=None):
    u=min(1,(10*t+sub)/500);val=origin[7:]+u*u*(3-2*u)*(target-origin[7:]) if u<1 else target
    buf.append((d.qpos[7:].copy(),d.qvel[6:].copy()))
    pos,vel=buf[max(0,len(buf)-1-feedback)]
-   pq,pv = compensator.correct(pos,vel)
    requested=np.maximum(requested,abs(kp*(np.clip(val,lo,hi)-pos)-kd*vel))
-   error=lib.step(pos,vel,np.clip(val,lo,hi),kp,kd,cap,tau,stat,commanded,pq-pos,pv-vel)
+   error=lib.step(pos,vel,np.clip(val,lo,hi),kp,kd,cap,tau,stat,commanded,feedback)
    if error or not np.isfinite(tau).all():error=error or 99;break
    direct_hits+=np.count_nonzero(abs(tau[direct])>=cap[direct]-.031)
-   compensator.record(commanded)
    d.ctrl[:]=tau[ids];mj.mj_step(m,d)
    if d.qpos[2]<.4 or not np.isfinite(d.qpos).all():error=98;break
   if error or tilt[-1]>50:break

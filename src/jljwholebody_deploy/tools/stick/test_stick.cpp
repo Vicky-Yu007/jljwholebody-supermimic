@@ -1,22 +1,162 @@
 #include "jljwholebody_deploy/stick.hpp"
+#include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_compliance.hpp"
 #include <cassert>
 #include <iostream>
 #include <limits>
 #include <string>
 using jljwholebody_deploy::Stick;
+
+// Deliberately reverse the index map to catch policy/hardware order mistakes.
+struct Bounds {
+  struct Joint {
+    std::size_t hardware_index;
+    double lower=-1, upper=1, direction=1, offset_rad=0;
+  };
+  Joint policy_joint(std::size_t i) const { return {28-i}; }
+};
+
+static void check_attitude(const YAML::Node &p) {
+  constexpr double deg=0.017453292519943295;
+  Stick s(p);
+  Bounds bounds;
+  std::array<double,29> q{},v{};
+  auto observe=[&](double degrees, float axis=0, float speed=0) {
+    const double a=degrees*deg;
+    std::array<float,3> g{float(std::sin(a)),0,float(-std::cos(a))};
+    // As in deployment, the arming guard sees the raw measurement.
+    s.step(axis,g[2],speed,0);
+    s.prepare_observation(q.data(),v.data(),{0,0,0},g,0,bounds);
+    assert(std::abs(std::hypot(g[0],g[2])-1)<1e-6);
+    return std::atan2(g[0],-g[2])/deg;
+  };
+  for (const double bias : {-2.4,-2.,2.,2.4}) {
+    s.reset();
+    assert(s.pitch_bias_rad()==0);
+    for (int i=0;i<249;++i) assert(std::abs(observe(bias)-bias)<1e-5);
+    const double first=observe(bias);
+    assert(std::abs(first-bias)<.05);
+    for (int i=0;i<150;++i) observe(bias);
+    assert(std::abs(s.pitch_bias_rad())<=2*deg+1e-9);
+    assert(std::abs(observe(bias))<.6);
+    // The corrected estimate could fall inside 5 degrees. Raw tilt must veto.
+    observe(std::copysign(5.5,bias),1);
+    assert(std::string(s.gate)=="tilt" && std::string(s.phase)=="standing");
+    for (int i=0;i<24;++i) observe(bias);
+    observe(bias,1);
+    assert(std::string(s.gate)=="neutral_required");
+    for (int i=0;i<25;++i) observe(bias);
+    observe(bias,1);
+    assert(std::string(s.phase)=="walk");
+  }
+  // Out-of-band, noisy, moving or inconsistent feet must not calibrate.
+  for (int test=0;test<5;++test) {
+    s.reset();
+    q[bounds.policy_joint(4).hardware_index]=test==4 ? 3*deg : 0;
+    for (int i=0;i<450;++i) {
+      const double bias=test==0 ? 3. : test==1 ? .1 : test==2 ? (i%2 ? 1. : 2.) : 1.;
+      observe(bias,0,test==3 ? .3f : 0.f);
+      assert(s.pitch_bias_rad()==0);
+    }
+  }
+}
+
+static void check_effort() {
+  using jljwholebody_deploy::stick_knee_effort;
+  using jljwholebody_deploy::stick_waist_effort;
+  double last=0;
+  for (int i=0;i<=200;++i) {
+    const double t=stick_knee_effort(i);
+    assert(t>=last && t<=112 && t==-stick_knee_effort(-i));
+    assert(i<=90 ? t==i : t<i);
+    last=t;
+  }
+  double pitch=12,roll=-16;
+  stick_waist_effort(pitch,roll);
+  assert(pitch==12 && roll==-16);
+  pitch=30; roll=-40;
+  stick_waist_effort(pitch,roll);
+  const double norm=std::hypot(pitch,roll);
+  assert(norm>24 && norm<=31 && pitch>0 && std::abs(4*pitch+3*roll)<1e-10);
+  for (const auto bad : {std::numeric_limits<double>::quiet_NaN(),
+                          std::numeric_limits<double>::infinity()}) {
+    bool knee=false,waist=false;
+    try {stick_knee_effort(bad);} catch (const std::runtime_error &) {knee=true;}
+    pitch=bad;
+    try {stick_waist_effort(pitch,roll);} catch (const std::runtime_error &) {waist=true;}
+    assert(knee && waist);
+  }
+}
+
 int main(int argc,char **argv) {
   assert(argc==2);
   auto p=YAML::LoadFile(argv[1]);
+  check_attitude(p);
+  check_effort();
+  std::cout<<"PASS stationary bias, raw tilt veto, reset and effort shaping\n";
   Stick s(p);
   auto tick=[&](float axis){return s.step(axis,-1,0,0);};
+  Bounds bounds;
+  std::array<double,29> y{},pose{};
+  pose[26]=.99;
+  for(int i=0;i<276;++i) {
+    tick(0);
+    y.fill(.1);
+    s.compensate_idle(y.data(),pose.data(),bounds);
+    if(i<=250) assert(y[27]==.1);
+  }
+  assert(std::abs(y[27]-.005)<1e-10 && y[0]==.1);
+  assert(std::abs(y[26]-.22)<1e-10);
+  for (int i=1;i<=30;++i) {
+    assert(tick(1)==194+i);
+    y.fill(.1);
+    s.compensate_idle(y.data(),pose.data(),bounds);
+    assert(y[27]>.005 && y[27]<=.1);
+  }
+  assert(y[27]==.1);
+  // The final pose of the stop clip must remain free to balance during a long pause.
+  for(int i=0;i<300;++i) tick(1);
+  pose[27]=-.02;
+  for(int i=0;i<600;++i) {
+    tick(0);
+    y.fill(.1);
+    s.compensate_idle(y.data(),pose.data(),bounds);
+  }
+  assert(std::string(s.phase)=="ready_stopped" && y[27]==.1);
+  for(int i=0;i<30;++i) {
+    tick(1);
+    assert(std::string(s.phase)=="restart_transfer");
+    y.fill(.1);
+    s.compensate_idle(y.data(),pose.data(),bounds);
+    assert(y[27]==.1);
+  }
+  assert(y[27]==.1);
+  s.reset();
+  tick(0);
+  y.fill(.3);
+  s.compensate_idle(y.data(),pose.data(),bounds);
+  assert(y[27]==.3);
+  s.reset();
+  jljwholebody_deploy::StickFeedback feedback;
+  std::array<double,29> q{},v{};
+  v.fill(1.);
+  feedback.correct(q.data(),v.data(),5,1.25);
+  assert(v[12]==1. && v[15]==1. && v[13]==.65 && v[14]==.65);
+  bool stale=false;
+  try {feedback.correct(q.data(),v.data(),6,1.25);}
+  catch(const std::runtime_error &) {stale=true;}
+  assert(stale);
   for(int i=0;i<500;++i) assert(tick(1)==0);
   for(int i=0;i<25;++i) tick(0);
   assert(s.step(1,-.98,0,0)==0);
+  assert(std::string(s.gate)=="tilt");
   assert(tick(1)==0);
   for(int i=0;i<25;++i) tick(0);
   assert(s.step(1,-1,.3,0)==0);
+  assert(std::string(s.gate)=="gyro");
   for(int i=0;i<25;++i) tick(0);
   assert(s.step(1,-1,0,.21)==0);
+  assert(std::string(s.gate)=="joint_speed");
   for(int i=0;i<25;++i) tick(0);
   assert(tick(.34)==0 && tick(.36)==195 && tick(.2)==196);
   bool caught=false;

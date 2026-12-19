@@ -16,14 +16,21 @@ extern "C" Engine *stick_open(const char *dir) {
     return new Engine(dir,p,names);
   } catch(const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return nullptr; }
 }
-extern "C" const char *stick_step(Engine *e,const double *s,float axis,double *out) {
+extern "C" const char *stick_step_timed(Engine *e,const double *s,float axis,double *out,double feedback_ms) {
   try {
     int f=e->stick.step(axis,s[63],std::hypot(s[58],s[59],s[60]), Stick::max_speed(s+29,29));
-    const auto &y=e->policy.step({s,s+29},{s+29,s+58},
-      {float(s[58]),float(s[59]),float(s[60])},{float(s[61]),float(s[62]),float(s[63])},f);
+    std::vector<double> q(s,s+29);
+    const std::array<float,3> w{float(s[58]),float(s[59]),float(s[60])};
+    std::array<float,3> g{float(s[61]),float(s[62]),float(s[63])};
+    e->stick.prepare_observation(q.data(),s+29,w,g,feedback_ms,e->policy);
+    const auto &y=e->policy.step(q,{s+29,s+58},w,g,f);
     std::copy(y.begin(),y.end(),out);
+    e->stick.compensate_idle(out,s,e->policy);
     out[29]=f;
     return e->stick.phase;
   } catch(const std::exception &ex) { std::fprintf(stderr,"%s\n",ex.what()); return nullptr; }
 }
 extern "C" void stick_close(Engine *e) {delete e;}
+extern "C" const char *stick_step(Engine *e,const double *s,float axis,double *out) {
+  return stick_step_timed(e,s,axis,out,0.);
+}

@@ -16,8 +16,9 @@ class Native:
         vec = np.ctypeslib.ndpointer(np.float64, ndim=1, flags='C_CONTIGUOUS')
         lib.stick_open.argtypes = [ct.c_char_p]
         lib.stick_open.restype = ct.c_void_p
-        lib.stick_step.argtypes = [ct.c_void_p, vec, ct.c_float, vec]
-        lib.stick_step.restype = ct.c_char_p
+        lib.stick_step_timed.argtypes = [ct.c_void_p, vec, ct.c_float, vec, ct.c_double]
+        lib.stick_step_timed.restype = ct.c_char_p
+        self.feedback_ms = 0.
         lib.stick_close.argtypes = [ct.c_void_p]
         lib.stick_close.restype = None
         self.count = count
@@ -40,7 +41,7 @@ class Native:
         out = np.empty((self.count,30))
         phases = []
         for i,h in enumerate(self.handles):
-            p = self.lib.stick_step(h,state[i],float(axis),out[i])
+            p = self.lib.stick_step_timed(h,state[i],float(axis),out[i],self.feedback_ms)
             if not p:
                 raise RuntimeError('C++ step failed')
             phases.append(p.decode())

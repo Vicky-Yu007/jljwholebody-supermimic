@@ -1,3 +1,5 @@
+#include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -15,23 +17,45 @@ extern "C" int setup(){
  for(int i=0;i<3;i++)if(!k[i].load_from_yaml(paths[i],err)){fprintf(stderr,"%s\n",err.c_str());return -1;}
  return 0;
 }
-extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double* cap,double* tau,double* stats,double* commanded,double* dq,double* dv){
- for(int i=0;i<29;i++)tau[i]=std::clamp(kp[i]*(ref[i]-q[i]-dq[i])-kd[i]*(v[i]+dv[i]),-cap[i],cap[i]);
- std::copy(tau,tau+29,commanded);
+// Reconstruct the parallel joint state before applying the same PD observer
+// as the deployment node. Keep the uncorrected state for policy feedback.
+static thread_local jljwholebody_deploy::StickFeedback observer;
+extern "C" void reset_observer() { observer.reset(); }
+extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double* cap,double* tau,double* stats,double* commanded,unsigned age){
+ if(age>5 || !(kd[5]>0))return 80;
+ double measured_q[29],measured_v[29];
+ std::copy_n(q,29,measured_q);
+ std::copy_n(v,29,measured_v);
+ struct Pair {double x,y,u,w,pt,rt;};
+ Pair pair[3];
  for(int i=0;i<3;i++){
  auto& a=k[i]; int j=i==0?4:i==1?10:14, l=i==2?13:j+1;
- double p=q[j],r=q[l],x,y,u,w,b,c,z,h,px,rx;
+ double p=q[j],r=q[l],b,c,z,h,px,rx;
+ auto &[x,y,u,w,pt,rt]=pair[i];
  auto pl=a.pitch_limits(),rl=a.roll_limits();
- double pt=std::clamp(ref[j],pl.min,pl.max),rt=std::clamp(ref[l],rl.min,rl.max);
+ pt=std::clamp(ref[j],pl.min,pl.max);rt=std::clamp(ref[l],rl.min,rl.max);
  if(!a.inverse(pt,rt,x,y,err))return 10+i;
  if(!a.inverse(p,r,x,y,err))return 20+i;
  if(!a.joint_to_motor_velocities(p,r,x,y,v[j],v[l],u,w,err))return 30+i;
  if(!a.forward(x,y,px,rx,err,stats[7+j],stats[7+l]))return 40+i;
  if(!a.motor_to_joint_dynamics(px,rx,x,y,u,w,0,0,z,h,b,c,err))return 50+i;
- stats[7+j]=px;stats[7+l]=rx;stats[36+j]=z;stats[36+l]=h;
+ measured_q[j]=stats[7+j]=px; measured_q[l]=stats[7+l]=rx;
+ measured_v[j]=stats[36+j]=z; measured_v[l]=stats[36+l]=h;
  stats[65+j]=std::max(stats[65+j],fabs(p-px));stats[65+l]=std::max(stats[65+l],fabs(r-rx));
- double tp=std::clamp(kp[j]*(pt-px-dq[j])-kd[j]*(z+dv[j]),-cap[j],cap[j]);
- double tr=std::clamp(kp[l]*(rt-rx-dq[l])-kd[l]*(h+dv[l]),-cap[l],cap[l]);
+ }
+ observer.correct(measured_q,measured_v,age,kd[5]);
+ auto effort=[&](int j,double target) {
+   double demand=kp[j]*(target-measured_q[j])-kd[j]*measured_v[j];
+   if(j==3 || j==9)demand=jljwholebody_deploy::stick_knee_effort(demand);
+   return std::clamp(demand,-cap[j],cap[j]);
+ };
+ for(int j=0;j<29;++j)tau[j]=commanded[j]=effort(j,ref[j]);
+ for(int i=0;i<3;i++){
+ auto& a=k[i]; int j=i==0?4:i==1?10:14, l=i==2?13:j+1;
+ auto &[x,y,u,w,pt,rt]=pair[i];
+ double p=q[j],r=q[l],px=stats[7+j],rx=stats[7+l],b,c,z,h;
+ double tp=effort(j,pt),tr=effort(l,rt);
+ if(i==2)jljwholebody_deploy::stick_waist_effort(tp,tr);
  commanded[j]=tp;commanded[l]=tr;
  if(!a.joint_to_motor_efforts(px,rx,x,y,tp,tr,b,c,err))return 60+i;
  double lim=i==2?30:40;
@@ -47,6 +71,7 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  int a=(j-15)%7;
  tau[j]=quant(tau[j],j<15?120:a<2?30:a<4?28:10);
  }
+ observer.record(commanded);
  return 0;
 }
 static thread_local double waist_peak=0;

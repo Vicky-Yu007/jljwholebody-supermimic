@@ -37,10 +37,20 @@ mkdir export
 ln -s "$root/src/jljwholebody_deploy/config/policies/supermimic/stick_22000" export/bundle
 sha256sum -c "$b/assets.sha256"
 bash "$b/build.sh"
+# Collect every suite even when an earlier simulation fails. Never allow a
+# later success to erase a failed subprocess or a failed CSV validation.
+failed=0
 for mode in fixed settled; do
   echo "Starting $mode, 44 cases. Progress: wc -l '$out/$mode.csv' (45 with header)"
-  "$py" -Bu "$b/handoff.py" "$mode" -.04 1 > "$mode.csv"
+  "$py" -Bu "$b/handoff.py" "$mode" -.04 1 > "$mode.csv" || failed=1
 done
 echo "Starting 18 additional release and restart cases"
-"$py" -Bu "$b/release_test.py" > release.csv
-"$py" "$b/report_handoff.py"
+"$py" -Bu "$b/release_test.py" > release.csv || failed=1
+"$py" -B "$b/report_handoff.py" || failed=1
+echo "Starting 33 long-stand cases. Progress: wc -l '$out/stand30.csv' (34 with header)"
+"$py" -Bu "$b/stand30.py" > stand30.csv || failed=1
+"$py" -B "$b/report_stand30.py" stand30.csv || failed=1
+echo "Starting 3 extended neutral holds before the second push"
+STAND_TRACE_DIR=${STAND_TRACE_DIR:+"$STAND_TRACE_DIR/longpause"} "$py" -Bu "$b/stand30.py" --long-pause > longpause.csv || failed=1
+"$py" -B "$b/report_stand30.py" --long-pause || failed=1
+exit "$failed"

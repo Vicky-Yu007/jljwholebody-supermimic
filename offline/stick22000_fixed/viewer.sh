@@ -25,11 +25,13 @@ if ! [[ src -ef "$root/src" && export/bundle -ef "$root/src/jljwholebody_deploy/
   echo "Please use the output of check_handoff.sh from this checkout." >&2
   exit 2
 fi
-for file in fixed.csv settled.csv release.csv libfeedback.so mit.so takeover.so policy.so; do
+for file in fixed.csv settled.csv release.csv stand30.csv longpause.csv libfeedback.so mit.so takeover.so policy.so; do
   [[ -s "$file" ]] || { echo "Audit incomplete, missing $file" >&2; exit 2; }
 done
 sha256sum -c "$here/assets.sha256"
 sha256sum -c "$root/tools/stick22000.sha256"
 "$py" -B "$here/report_handoff.py"
+"$py" -B "$here/report_stand30.py"
+"$py" -B "$here/report_stand30.py" --long-pause
 "$py" -B -c 'import viser' || { echo "Install with: $py -m pip install viser==1.1.1" >&2; exit 2; }
 exec "$py" -Bu "$here/viewer.py" --port "${VISER_PORT:-18096}"

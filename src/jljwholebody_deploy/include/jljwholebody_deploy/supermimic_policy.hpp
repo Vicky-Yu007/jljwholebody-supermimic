@@ -40,6 +40,7 @@ public:
     std::size_t frame);
 
   const Joint & hardware_joint(std::size_t hardware_index) const;
+  const Joint & policy_joint(std::size_t index) const { return joints_.at(index); }
   std::size_t frame_count() const;
 
 private:

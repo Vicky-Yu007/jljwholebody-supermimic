@@ -44,6 +44,7 @@
 #include "jljwholebody_deploy/supermimic_policy.hpp"
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/wholebody_policy.hpp"
 #include "jljwholebody_hardware/dm_motor_manager.hpp"
@@ -3392,16 +3393,26 @@ private:
         std::hypot(angular_velocity[0], angular_velocity[1], angular_velocity[2]),
         jljwholebody_deploy::Stick::max_speed(state.velocities.data(), state.velocities.size()));
     }
+    auto gravity = compute_projected_gravity(imu.orientation);
+    auto positions = state.positions;
+    if (stick_ && compensate_) {
+      if (positions.size()!=29 || state.velocities.size()!=29)
+        throw std::runtime_error("Invalid stick observation");
+      stick_->prepare_observation(positions.data(), state.velocities.data(), angular_velocity,
+        gravity, stick_feedback_ms_.load(), *danc_policy_);
+    }
     const auto & targets = danc_policy_->step(
-      state.positions, state.velocities, angular_velocity, compute_projected_gravity(imu.orientation),
-      frame);
+      positions, state.velocities, angular_velocity, gravity, frame);
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (current_mode_.load() == Mode::kDanc && generation == danc_generation_) {
       danc_targets_ = targets;
+      if (stick_ && compensate_) stick_->compensate_idle(danc_targets_.data(), state.positions.data(), *danc_policy_);
       danc_last_policy_time_ = step_start;
       if (stick_) {
         danc_frame_ = frame;
         stick_phase_ = stick_->phase;
+        stick_gate_ = stick_->gate;
+        stick_bias_deg_ = stick_->pitch_bias_rad()*57.29577951308232;
         const auto now = SteadyClock::now();
         stick_imu_ms_ = std::max(stick_imu_ms_,
           std::chrono::duration<double, std::milli>(now - imu.stamp).count());
@@ -3918,13 +3929,15 @@ private:
 
     Mode mode;
     std::size_t danc_frame;
-    const char *stick_phase;
-    double imu_ms, state_ms;
+    const char *stick_phase, *stick_gate;
+    double imu_ms, state_ms, stick_bias_deg;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       mode = current_mode_.load();
       danc_frame = danc_frame_;
       stick_phase = stick_phase_;
+      stick_gate = stick_gate_;
+      stick_bias_deg = stick_bias_deg_;
       imu_ms = stick_imu_ms_;
       state_ms = stick_state_ms_;
     }
@@ -3967,7 +3980,9 @@ private:
           << " danc_calibrated=" << (config_.danc_joint_calibration_path.empty() ? "false" : "true")
           << " danc_frame=" << danc_frame << "/" << danc_policy_->frame_count();
       if (stick_) {
-        oss << " stick_phase=" << stick_phase
+        oss << " stick_phase=" << stick_phase << " stick_gate=" << stick_gate
+            << " stick_pitch_bias_deg=" << stick_bias_deg
+            << " stick_feedback_ms=" << stick_feedback_ms_.load()
             << " imu_callback_to_target_max_ms=" << imu_ms
             << " state_update_to_target_max_ms=" << state_ms;
       }
@@ -4190,12 +4205,23 @@ private:
         last_feedback_generation_=feedback_generation;
       }
       const auto now=SteadyClock::now();
-      double age=0;
+      // A stale arm must still trip the watchdog, but it must not cause
+      // the policy to predict ahead of freshly sampled legs.
+      double age=0, common_leg_age=0.010;
+      unsigned leg_count=0;
       for (const auto &motor:states) {
         if (!motor.valid || motor.stamp>now) throw std::runtime_error("Invalid motor feedback time");
-        age=std::max(age,std::chrono::duration<double>(now-motor.stamp).count());
+        const auto sample_age=std::chrono::duration<double>(now-motor.stamp).count();
+        age=std::max(age,sample_age);
+        if (motor.name.find("_hip_")!=std::string::npos ||
+            motor.name.find("_knee")!=std::string::npos ||
+            motor.name.find("_ankle_parallel_")!=std::string::npos) {
+          common_leg_age=std::min(common_leg_age,sample_age);
+          ++leg_count;
+        }
       }
       if (age>0.010) throw std::runtime_error("Stick feedback older than 10 ms");
+      stick_feedback_ms_.store(leg_count==12 ? 1000.*common_leg_age : 0.);
       jljwholebody_deploy::StickFeedback::Vector q{},v{};
       for (size_t i=0;i<29;++i) {
         auto j=feedback_index_[i];
@@ -4337,14 +4363,18 @@ private:
 
         const double current_pitch = logical_state.positions[binding.pitch_joint_index];
         const double current_roll = logical_state.positions[binding.roll_joint_index];
-        const double pitch_effort = danc_driving ?
+        double pitch_effort = danc_driving ?
           danc_effort(binding.pitch_joint_index, pitch_target, pd_state) :
           pitch_kp * (pitch_target - current_pitch) -
           pitch_kd * logical_state.velocities[binding.pitch_joint_index];
-        const double roll_effort = danc_driving ?
+        double roll_effort = danc_driving ?
           danc_effort(binding.roll_joint_index, roll_target, pd_state) :
           roll_kp * (roll_target - current_roll) -
           roll_kd * logical_state.velocities[binding.roll_joint_index];
+        if (danc_driving && compensate_ && binding.pitch_joint_index==feedback_index_[14] &&
+            binding.roll_joint_index==feedback_index_[13]) {
+          jljwholebody_deploy::stick_waist_effort(pitch_effort,roll_effort);
+        }
         commanded_logical_torques[binding.pitch_joint_index] = pitch_effort;
         commanded_logical_torques[binding.roll_joint_index] = roll_effort;
         if (!binding.kinematics.joint_to_motor_efforts(
@@ -4440,7 +4470,9 @@ private:
     if (!std::isfinite(effort)) {
       throw std::runtime_error("danc joint effort is not finite");
     }
-    return std::clamp(effort, -joint.effort_limit, joint.effort_limit);
+    const bool knee = compensate_ && (index==feedback_index_[3] || index==feedback_index_[9]);
+    return std::clamp(knee ? jljwholebody_deploy::stick_knee_effort(effort) : effort,
+      -joint.effort_limit, joint.effort_limit);
   }
 
   double resolve_gain(const double configured_gain, const double default_gain) const
@@ -5602,6 +5634,9 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
         danc_start_time_ = danc_last_policy_time_ = transition_time;
         danc_frame_ = 0U;
         stick_phase_ = "takeover";
+        stick_gate_ = "settling";
+        stick_bias_deg_ = 0.;
+        stick_feedback_ms_.store(0.);
         stick_imu_ms_ = stick_state_ms_ = 0.0;
         danc_complete_ = false;
         ++danc_generation_;
@@ -5777,6 +5812,9 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   SteadyClock::time_point danc_last_policy_time_ {};
   std::size_t danc_frame_ {0U};
   const char *stick_phase_ {"idle"};
+  const char *stick_gate_ {"none"};
+  double stick_bias_deg_ {0.};
+  std::atomic<double> stick_feedback_ms_ {0.};
   double stick_imu_ms_ {0.0}, stick_state_ms_ {0.0};
   bool danc_complete_ {false};
   bool compensate_{false};

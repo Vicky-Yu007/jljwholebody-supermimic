@@ -19,6 +19,12 @@ public:
         q[j] += (ticks <= 4 ? .25 : .05) * .002 * ticks * v[j];
       }
     }
+    // Reduce delayed waist derivative feedback as the sample age approaches 10 ms.
+    // Applies only to the PD path, never to policy input or arming checks.
+    if (ticks > 3) {
+      const double scale = 1.0 - .175 * (ticks - 3);
+      for (auto j : {13,14}) v[j] *= scale;
+    }
     if (roll_kd > 2.) {
       for (auto j : {5,11}) {
         filtered_[j] += (2. / roll_kd) * (v[j] - filtered_[j]);
