@@ -17,13 +17,17 @@ lib.fixed_pd.argtypes=[vec]*7
 stand_offset=ct.CDLL('./takeover.so').stand_offset
 stand_offset.argtypes=[ct.c_double,ct.c_double]
 stand_offset.restype=ct.c_double
-def warm(d,seconds=5,viewer=None):
+damped_stand=ct.CDLL('./takeover.so').damped_stand
+damped_stand.argtypes=[ct.c_double]*3+[ct.c_bool]
+damped_stand.restype=ct.c_double
+def warm(d,seconds=5,viewer=None,rate_source=None):
  start=d.qpos[7:].copy();tau=np.zeros(29);r=np.empty(9)
  for i in range(round(seconds/.002)):
   if viewer is not None and i%10==0 and viewer.draw(d,i//10,"fixed"):return i*.002,999
   u=min(1.,i*.002/f['transition_duration_s'])
   ref=start+u*u*(3-2*u)*(target-start)
-  ref[[4,10]]+=stand_offset(i*.002,bias)
+  rate,fresh=rate_source(i,d) if rate_source else (d.qvel[4],True)
+  ref[[4,10]]+=damped_stand(i*.002,bias,rate,fresh)
   if lib.fixed_pd(d.qpos[7:],d.qvel[6:],ref,K,D,L,tau):return i*.002,999
   d.ctrl[:]=tau[ids];mj.mj_step(m,d);mj.mju_quat2Mat(r,d.qpos[3:7])
   tilt=math.degrees(math.acos(np.clip(r[8],-1,1)))

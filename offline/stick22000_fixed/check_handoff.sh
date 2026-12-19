@@ -40,6 +40,8 @@ bash "$b/build.sh"
 # Collect every suite even when an earlier simulation fails. Never allow a
 # later success to erase a failed subprocess or a failed CSV validation.
 failed=0
+echo "Starting 15 fixed damping checks"
+"$py" -Bu "$b/startup_test.py" > startup.csv || failed=1
 for mode in fixed settled; do
   echo "Starting $mode, 44 cases. Progress: wc -l '$out/$mode.csv' (45 with header)"
   "$py" -Bu "$b/handoff.py" "$mode" -.04 1 > "$mode.csv" || failed=1
@@ -53,4 +55,7 @@ echo "Starting 33 long-stand cases. Progress: wc -l '$out/stand30.csv' (34 with 
 echo "Starting 3 extended neutral holds before the second push"
 STAND_TRACE_DIR=${STAND_TRACE_DIR:+"$STAND_TRACE_DIR/longpause"} "$py" -Bu "$b/stand30.py" --long-pause > longpause.csv || failed=1
 "$py" -B "$b/report_stand30.py" --long-pause || failed=1
+echo "Starting 30 s continuous forward push and restart"
+"$py" -Bu "$b/straight_test.py" > straight.csv || failed=1
+"$py" -B "$b/report_extra.py" || failed=1
 exit "$failed"

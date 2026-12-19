@@ -77,13 +77,13 @@ bash tools/build_stick.sh
 bash src/jljwholebody_bringup/scripts/build_cannelloni.sh
 bash tools/stick_22000.sh --check
 bash tools/stick_22000.sh --launch-check
-(cd offline/stick22000_fixed && python3 report_handoff.py && python3 report_stand30.py && python3 report_stand30.py --long-pause)
+(cd offline/stick22000_fixed && python3 report_handoff.py && python3 report_stand30.py && python3 report_stand30.py --long-pause && python3 report_extra.py)
 ```
 
 - 构建应完成 5 个 ROS 包和 Cannelloni 网桥。若权重合并或校验失败，请重新用空目录克隆，勿混用旧文件。
 - `--check` 核对配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。合成输入有一项故意等待 15 秒以测试拒绝使能。
 - `--launch-check` 通过实际 ROS launch 加载节点。核对 `stick_22000`、`2300 frames at 50 Hz`、`shadow=true`、`hardware was not opened` 和进程正常退出。另一个 490 维 ONNX 属于保留的 loco。手柄策略为 930 维历史、680 维参考、29 维输出。
-- 最后一行只复核仓库内的五份结果表，应为 44/44、44/44、18/18、33/33、3/3。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
+- 最后一行只复核仓库内的七份结果表，应为 44/44、44/44、18/18、33/33、3/3、15/15、1/1。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
 
 <a name="inputs"></a>
 
@@ -192,6 +192,8 @@ ros2 bag record /joy /imu/data /deploy/joint_states /deploy/mode /deploy/status 
 
 ## 4. 从 fixed 切到 SuperMimic，用手柄走、停、再走
 
+**保留 22000 步原权重和按键。** 这版在固定站姿过渡时用俯仰角速度减晃，接管时让策略更早参与平衡。行走中用接管时的朝向做小幅航向修正。它不测量实机的平面位置，仍可能向一侧走偏。
+
 **两段等待分别计时。** 进入 `fixed` 后先等站姿过渡结束，按 RB + X 成功切换后还要等策略就绪。
 
 本版 SuperMimic 的模式名是 **`danc`**。在 `/deploy/status` 里确认 `mode=danc` 和 `danc_shadow=false`，同一行的 `shadow=true` 属于旧 loco。**不要用 A + RB 切换**，那会进入旧 loco，在本配置下支撑会减弱。每次只按一组组合键，用完全部松开。
@@ -205,9 +207,15 @@ ros2 bag record /joy /imu/data /deploy/joint_states /deploy/mode /deploy/status 
 | 5. **松杆回中并保持** | 前进量低于 0.15 请求收步，可能先等 `stop_queued`，再到 `braking`、`stopped`。等到 `ready_stopped` 才能再次推杆。 |
 | 6. 再次前推并保持 | `restart_transfer` 过渡约 2 秒，再进入 `walk`。无需再次按 RB + X。 |
 
+按 RB + X 时会重新检查 IMU。消息接收后已超过 40 ms、倾角大于约 5° 或角速度大于 0.25 rad/s 时保留 fixed，拒绝切换。先确认机身稳定和传感器正常，再松开组合键重新按。若仍在摆动，按现场规程中止，不要靠反复按键尝试接管。
+
 ### 先确认接管与长站
 
-在防跌保护下，切入后先回中观察 30 秒。[33 组长站测试](offline/stick22000_fixed/README.md)均完成两次起停，但叠加偏差和延迟时，切入后头两秒的最大平面位移仍达 38.5 cm。请留出移动空间。30 秒是现场测试的观察时长，正常起步由就绪状态决定。首次站立补偿会在就绪后逐渐稳定髋膝，推杆后用 0.6 秒退出。再次停稳后沿用收步姿态。俯仰修正以平地双脚贴地为前提。左右腿推算结果一致也不能证明两脚都受力，坡面、单脚悬空或防跌装置提起机身时不要推杆。
+在防跌保护下，切入后先回中观察 30 秒。
+
+[33 组长站测试](offline/stick22000_fixed/README.md)均完成两次起停。这组测试的前两秒最大平面位移为 6.25 cm，另一组 44 项接管时扰动测试的最大值为 9.68 cm。标准姿态连续前推 30 秒至收步后的最大横偏为 32.4 cm。这 33 组中，首次松杆后最长用了 5.16 秒才重新就绪。实机可能需要更多时间和空间。松杆后等到 `ready_stopped` 再推，紧急情况按现场急停规程处理。
+
+30 秒是现场测试的观察时长，正常起步由就绪状态决定。首次站立补偿会在就绪后逐渐稳定髋膝，推杆后用 0.6 秒退出。再次停稳后沿用收步姿态。俯仰修正以平地双脚贴地为前提。左右腿推算结果一致也不能证明两脚都受力，坡面、单脚悬空或防跌装置提起机身时不要推杆。
 
 观察 `/deploy/status` 的 `stick_pitch_bias_deg` 和 `stick_feedback_ms`。前者是加在策略观测上的俯仰补偿量，最大绝对值为 2°，收步时逐渐退出。后者是两腿 12 个电机反馈中最短的接收后等待时间，用于判断是否整组腿部反馈都晚到。它不包含接收前的链路延迟。任一电机反馈超出 10 ms 的保护仍独立生效。接管期间发现持续摆动、脚底滑动或姿态异常，按现场规程中止。
 

@@ -22,6 +22,9 @@ direct=[j for j in range(29) if j not in (4,5,10,11,13,14)]
 offset=ct.CDLL("./takeover.so").offset
 offset.argtypes=[ct.c_double]*3
 offset.restype=ct.c_double
+weight=ct.CDLL("./takeover.so").weight
+weight.argtypes=[ct.c_double]*2
+weight.restype=ct.c_double
 def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, release_test=None):
  name,roll,pitch,feedback,lag,onset=args
  for j in range(15,29):
@@ -47,7 +50,7 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
  for t in range((100 if screen else ticks) if viewer is None else 10**9):
   if t==550:d.qvel[1]+=side
   mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
-  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9]])
+  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9],[math.atan2(r[3],r[0])]])
   if t:
    if feedback:obs[:29],obs[29:58]=buf[max(0,len(buf)-feedback)]
    for j in (4,5,10,11,13,14):obs[j]=stat[7+j];obs[j+29]=stat[36+j]
@@ -69,7 +72,8 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
   if viewer is not None and viewer.draw(d,t,phase):break
   targets.append(y[0]);target=targets[max(0,len(targets)-1-td)]
   for sub in range(10):
-   elapsed=(10*t+sub)*.002;u=min(1,elapsed/duration);val=origin[7:]+u*u*(3-2*u)*(target-origin[7:]) if u<1 else target
+   elapsed=(10*t+sub)*.002
+   val=origin[7:]+weight(elapsed,duration)*(target-origin[7:]) if elapsed<duration else target
    if elapsed<duration:val[[4,10]]+=offset(elapsed,duration,peak)
    buf.append((d.qpos[7:].copy(),d.qvel[6:].copy()))
    pos,vel=buf[max(0,len(buf)-1-feedback)]

@@ -16,7 +16,8 @@ extern "C" Engine *stick_open(const char *dir) {
     return new Engine(dir,p,names);
   } catch(const std::exception &e) { std::fprintf(stderr,"%s\n",e.what()); return nullptr; }
 }
-extern "C" const char *stick_step_timed(Engine *e,const double *s,float axis,double *out,double feedback_ms) {
+extern "C" const char *stick_step_heading(Engine *e,const double *s,float axis,double *out,
+                                           double feedback_ms,double yaw) {
   try {
     int f=e->stick.step(axis,s[63],std::hypot(s[58],s[59],s[60]), Stick::max_speed(s+29,29));
     std::vector<double> q(s,s+29);
@@ -26,9 +27,14 @@ extern "C" const char *stick_step_timed(Engine *e,const double *s,float axis,dou
     const auto &y=e->policy.step(q,{s+29,s+58},w,g,f);
     std::copy(y.begin(),y.end(),out);
     e->stick.compensate_idle(out,s,e->policy);
+    e->stick.compensate_heading(out,s,e->policy,yaw,f);
     out[29]=f;
     return e->stick.phase;
   } catch(const std::exception &ex) { std::fprintf(stderr,"%s\n",ex.what()); return nullptr; }
+}
+// Preserve the ABI of legacy replays without orientation telemetry.
+extern "C" const char *stick_step_timed(Engine *e,const double *s,float axis,double *out,double feedback_ms) {
+  return stick_step_heading(e,s,axis,out,feedback_ms,0.);
 }
 extern "C" void stick_close(Engine *e) {delete e;}
 extern "C" const char *stick_step(Engine *e,const double *s,float axis,double *out) {

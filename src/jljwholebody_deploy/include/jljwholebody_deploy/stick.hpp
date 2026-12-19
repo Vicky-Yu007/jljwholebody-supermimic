@@ -7,10 +7,11 @@
 #include <stdexcept>
 #include <vector>
 #include "stick_attitude.hpp"
+#include "stick_heading.hpp"
 
 namespace jljwholebody_deploy {
 class Stick {
-  struct Stop { int join, begin, end, restart; };
+  struct Stop { int join, begin, end, restart; bool single_support; };
   std::vector<Stop> stops_;
   int tick_=0, quiet_=0, frame_=0, chosen_=-1, cut_=0, cursor_=0;
   bool held_=false, armed_=false;
@@ -19,6 +20,7 @@ class Stick {
   unsigned fade_=30;
   unsigned idle_ticks_=0;
   StickAttitude attitude_;
+  StickHeading heading_;
   bool started_=false;
   double lead_=0.;
 public:
@@ -32,7 +34,9 @@ public:
     int next=p["walk_frames"].as<int>();
     if(next<780 || next>n) throw std::runtime_error("Short walking clip");
     for(auto s:p["stops"]) {
-      Stop a{s["join"].as<int>(),s["begin"].as<int>(),s["end"].as<int>(),s["restart"].as<int>()};
+      const auto name = s["name"].as<std::string>();
+      Stop a{s["join"].as<int>(),s["begin"].as<int>(),s["end"].as<int>(),s["restart"].as<int>(),
+             name == "stop_left_support" || name == "stop_right_support"};
       if(a.join<400 || a.join>550 || a.begin!=next || a.end<a.begin ||
          a.end>=n || a.restart!=a.end+1 || a.restart>n-100)
         throw std::runtime_error("Invalid stop range");
@@ -43,7 +47,7 @@ public:
   }
   void reset() {
     tick_=quiet_=frame_=cursor_=0; idle_ticks_=0; fade_=30; gate="settling";
-    attitude_={}; started_=false; lead_=0.;
+    attitude_={}; heading_={}; started_=false; lead_=0.;
     chosen_=-1; held_=armed_=false; state_=Standing; phase="standing";
   }
   // Pass copies into ONNX only. Raw gravity and velocities have already
@@ -109,6 +113,13 @@ public:
       }
       target[j]=std::clamp(target[j]+(1-u*u*(3-2*u))*correction_[i],joint.lower,joint.upper);
     }
+  }
+  template<class Policy>
+  void compensate_heading(double *target, const double *position, const Policy &policy,
+                          double yaw, int frame) {
+    // Do not pin the legs to the asymmetric stance of a single-support stop.
+    const bool anchor = chosen_ >= 0 && !stops_[chosen_].single_support;
+    heading_.update(target, position, policy, yaw, phase, frame, lead_, anchor);
   }
   static float max_speed(const double *velocity, std::size_t count) {
     if (count != 29) throw std::runtime_error("Expected 29 joint speeds");

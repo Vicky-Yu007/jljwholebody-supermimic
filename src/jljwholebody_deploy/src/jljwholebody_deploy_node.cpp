@@ -2480,6 +2480,23 @@ private:
       });
     }, "synthetic motor refusal");
     require(calls==5, "partial enable retried");
+    auto sample = latest_imu_;
+    const auto check_time = SteadyClock::now();
+    sample.stamp = check_time;
+    require(!stick_imu_ready(sample, check_time), "reject inverted takeover");
+    sample.orientation = tf2::Quaternion(0,0,0,1);
+    require(stick_imu_ready(sample, check_time), "accept upright takeover");
+    require(!stick_imu_ready(sample, check_time+std::chrono::milliseconds(41)), "reject stale takeover");
+    sample.angular_velocity[1] = .26;
+    require(!stick_imu_ready(sample, check_time), "reject rotating takeover");
+    sample.valid = false;
+    sample.angular_velocity[1] = 0.;
+    require(!stick_imu_ready(sample, check_time), "reject missing IMU at takeover");
+    last_error_message_ = "offline repeated fault";
+    last_error_time_ = SteadyClock::now();
+    report_fault("offline repeated fault", true);
+    require(current_mode_.load()==Mode::kPassive, "repeated fault must disarm");
+    RCLCPP_INFO(get_logger(), "PASS takeover IMU gates and repeated-fault disarm");
     RCLCPP_INFO(get_logger(), "PASS interrupted startup at 30 boundaries / partial enable failure");
     RCLCPP_INFO(get_logger(), "PASS stale gamepad / stale IMU / delayed or invalid feedback / tilt");
     RCLCPP_INFO(get_logger(), "PASS 22000 offline: 29 motors, fixed trim, takeover pulse, walk-stop-restart-stop");
@@ -2894,6 +2911,19 @@ private:
     if (!permitted()) throw std::runtime_error("Stick startup interrupted after enable");
   }
 
+  bool stick_imu_ready(const ImuSnapshot & imu, SteadyClock::time_point now) const
+  {
+    if (!imu.valid || now < imu.stamp ||
+      now - imu.stamp > std::chrono::milliseconds(40) ||
+      now - imu.stamp > to_steady_duration(config_.loop.imu_timeout_s) ||
+      !std::isfinite(imu.orientation.length2()) || imu.orientation.length2() < 1e-12)
+    {
+      return false;
+    }
+    return compute_projected_gravity(imu.orientation)[2] <= -.9961947F &&
+           std::hypot(imu.angular_velocity[0], imu.angular_velocity[1], imu.angular_velocity[2]) <= .25;
+  }
+
   void wait_for_stick_inputs(bool drive)
   {
     if (drive && (!motor_manager_ || motor_names_.size()!=29 ||
@@ -2913,11 +2943,9 @@ private:
         const auto & imu = latest_imu_;
         return rclcpp::ok() && joy_sub_->get_publisher_count()==1 && imu_sub_->get_publisher_count()==1 &&
           joy.valid && imu.valid && now-joy.stamp<=std::chrono::milliseconds(100) &&
-          now-imu.stamp<=std::chrono::milliseconds(40) &&
+          stick_imu_ready(imu, now) &&
           std::all_of(joy.axes.begin(),joy.axes.end(),[](float x){return std::abs(x)<.15F;}) &&
-          std::all_of(joy.buttons.begin(),joy.buttons.end(),[](int x){return x==0;}) &&
-          compute_projected_gravity(imu.orientation)[2]<=-.9961947F &&
-          std::hypot(imu.angular_velocity[0],imu.angular_velocity[1],imu.angular_velocity[2])<=.25;
+          std::all_of(joy.buttons.begin(),joy.buttons.end(),[](int x){return x==0;});
       };
     while (rclcpp::ok() && SteadyClock::now()<deadline) {
       if (!permitted()) {
@@ -3196,6 +3224,12 @@ private:
         const bool recording_start_pressed = dpad_recording_start_pressed(joy);
         const bool recording_stop_pressed = dpad_recording_stop_pressed(joy);
 
+        ImuSnapshot imu;
+        {
+          std::lock_guard<std::mutex> lock(imu_mutex_);
+          imu = latest_imu_;
+        }
+
         if (passive_combo && !last_passive_combo) {
           transition_to_mode(Mode::kPassive, "joystick");
         } else if (fixed_combo && !last_fixed_combo) {
@@ -3218,6 +3252,8 @@ private:
             RCLCPP_WARN(get_logger(), "Enter fixed mode and wait for it to settle before danc.");
           } else if (stick_ && std::abs(command_from_joy(joy)[0]) >= .15F) {
             RCLCPP_WARN(get_logger(), "Center the stick and press RB+X again.");
+          } else if (stick_ && !stick_imu_ready(imu, SteadyClock::now())) {
+            RCLCPP_WARN(get_logger(), "Stay in fixed: check IMU age, tilt and body rate before retrying RB+X.");
           } else {
             transition_to_mode(Mode::kDanc, "joystick", Mode::kFixed);
           }
@@ -3227,12 +3263,6 @@ private:
         last_loco_combo = loco_combo;
         if (joy_fresh) {
           last_danc_combo = danc_combo;
-        }
-
-        ImuSnapshot imu;
-        {
-          std::lock_guard<std::mutex> lock(imu_mutex_);
-          imu = latest_imu_;
         }
 
         auto mode = current_mode_.load();
@@ -3269,7 +3299,7 @@ private:
             mode = current_mode_.load();
           }
         }
-        const auto commands = build_commands_for_mode(mode, states);
+        const auto commands = build_commands_for_mode(mode, states, &imu);
         maybe_record_tracking_sample(mode, loop_start, imu);
         if (mode == current_mode_.load()) {
           if (config_.loop.command_timeout_ms == 0) {
@@ -3406,7 +3436,12 @@ private:
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (current_mode_.load() == Mode::kDanc && generation == danc_generation_) {
       danc_targets_ = targets;
-      if (stick_ && compensate_) stick_->compensate_idle(danc_targets_.data(), state.positions.data(), *danc_policy_);
+      if (stick_ && compensate_) {
+        stick_->compensate_idle(danc_targets_.data(), state.positions.data(), *danc_policy_);
+        const tf2::Matrix3x3 rotation(imu.orientation.normalized());
+        stick_->compensate_heading(danc_targets_.data(), state.positions.data(), *danc_policy_,
+          std::atan2(rotation[1][0], rotation[0][0]), frame);
+      }
       danc_last_policy_time_ = step_start;
       if (stick_) {
         danc_frame_ = frame;
@@ -4088,8 +4123,9 @@ private:
 
   std::vector<NamedMitCommand> build_commands_for_mode(
     const Mode mode,
-    const std::vector<MotorState> & states)
+    const std::vector<MotorState> & states, const ImuSnapshot * imu = nullptr)
   {
+    if (mode != Mode::kFixed) stand_damping_.reset();
     const bool danc_driving = mode == Mode::kDanc && !config_.danc_shadow_mode;
     if (!danc_driving) feedback_.reset();
     uint64_t feedback_generation=0;
@@ -4157,7 +4193,11 @@ private:
           config_.stick_stand_pitch_rad != 0.0) {
         const double age = std::chrono::duration<double>(
           SteadyClock::now() - fixed_transition_start_time).count();
-        const double trim = jljwholebody_deploy::stick_stand_offset(age, config_.stick_stand_pitch_rad);
+        const double sample_age = imu && imu->valid ?
+          std::chrono::duration<double>(SteadyClock::now() - imu->stamp).count() : -1.;
+        const bool fresh = sample_age >= 0. && sample_age <= std::min(.04, config_.loop.imu_timeout_s);
+        const double trim = stand_damping_.step(age, config_.stick_stand_pitch_rad,
+          fresh ? imu->angular_velocity[1] : 0., fresh);
         if (desired_logical_targets != &fixed_transition_targets) {
           fixed_transition_targets = *desired_logical_targets;
         }
@@ -4177,7 +4217,9 @@ private:
         fixed_transition_targets = blend_vectors(
           policy_transition_start_positions,
           policy_targets,
-          smoothstep01(elapsed_s / takeover_duration_s));
+          danc_driving && stick_ && compensate_ ?
+            jljwholebody_deploy::stick_takeover_weight(elapsed_s, takeover_duration_s) :
+            smoothstep01(elapsed_s / takeover_duration_s));
         if (danc_driving && stick_ && compensate_ && config_.stick_pitch_peak_rad != 0.0) {
           const double delta = jljwholebody_deploy::stick_takeover_offset(
             elapsed_s, takeover_duration_s, config_.stick_pitch_peak_rad);
@@ -5649,7 +5691,8 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
 
     std_msgs::msg::String mode_message;
     mode_message.data = to_string(next_mode);
-    mode_pub_->publish(mode_message);
+    // Offline command validation has no publishers.
+    if (mode_pub_) mode_pub_->publish(mode_message);
 
     RCLCPP_INFO(
       get_logger(),
@@ -5672,6 +5715,9 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
 
   void report_fault(const std::string & message, const bool throttle_repeated)
   {
+    // A repeated fault after re-entry must still disarm the controller.
+    // Only throttle diagnostics, never the transition to passive.
+    transition_to_mode(Mode::kPassive, "fault");
     const auto now = SteadyClock::now();
     {
       std::lock_guard<std::mutex> lock(error_mutex_);
@@ -5696,10 +5742,9 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
 
     std_msgs::msg::String error_message;
     error_message.data = message;
-    error_pub_->publish(error_message);
+    if (error_pub_) error_pub_->publish(error_message);
 
     RCLCPP_ERROR(get_logger(), "%s", message.c_str());
-    transition_to_mode(Mode::kPassive, "fault");
   }
 
   void publish_joint_state()
@@ -5821,6 +5866,7 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   std::array<size_t,29> feedback_index_{};
   uint64_t last_feedback_generation_{0};
   jljwholebody_deploy::StickFeedback feedback_;
+  jljwholebody_deploy::StickStandDamping stand_damping_;
   uint64_t danc_generation_ {0U};
   uint64_t danc_applied_generation_ {0U};
 

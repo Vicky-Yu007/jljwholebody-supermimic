@@ -29,7 +29,7 @@ class Viewer:
         server.initial_camera.position = (2.6, -2.7, 1.45)
         server.initial_camera.look_at = (.3, 0, .8)
         server.gui.add_markdown(
-            "**22000 步 · MuJoCo 离线仿真**  \n"
+            "**22000 步 · 减晃与航向修正 · 离线仿真**  \n"
             "先站立 5 秒，再自动切入 SuperMimic。等 ready 后点击推杆。"
             "松杆请求收步，等 ready_stopped 后再推。"
         )
@@ -66,6 +66,17 @@ class Viewer:
         if self.restart or not self.server.get_clients():
             self.restart = True
             return True
+        if phase == "fixed":
+            self.origin = d.qpos[:2].copy()
+            self.drift = 0.
+            self.peak_tilt = 0.
+        elif t == 0:
+            self.origin = d.qpos[:2].copy()
+        xy = d.qpos[:2] - self.origin
+        if phase != "fixed" and t <= 100:
+            self.drift = max(self.drift, 100. * np.linalg.norm(xy))
+            tilt = np.degrees(np.arccos(np.clip(1.-2.*sum(d.qpos[4:6]**2), -1., 1.)))
+            self.peak_tilt = max(self.peak_tilt, tilt)
         disabled = phase not in ("ready", "ready_stopped")
         if self.push.disabled != disabled:
             self.push.disabled = disabled
@@ -78,8 +89,10 @@ class Viewer:
                     node.position = tuple(d.geom_xpos[i])
                 if t % 5 == 0:
                     self.status.content = (
-                        f"**{phase}** · {t / 50:.1f} s · Δx {d.qpos[0] - q[0]:+.2f} m"
-                        f" · {'推杆' if self.axis else '松杆'}"
+                        f"**{phase}** · {t / 50:.1f} s · {'推杆' if self.axis else '松杆'}"
+                        + ("\n\n准备站立，等待接管" if phase == "fixed" else
+                           f"\n\n接管后前进 {xy[0]:+.2f} m · 横移 {xy[1]*100:+.1f} cm"
+                           f"\n\n头 2 秒峰值　位移 {self.drift:.2f} cm · 倾角 {self.peak_tilt:.2f}°")
                     )
         time.sleep(max(0, self.start + t * .02 - time.monotonic()))
         return False

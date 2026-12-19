@@ -1,6 +1,7 @@
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
+#include "jljwholebody_deploy/stick_takeover.hpp"
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -15,6 +16,87 @@ struct Bounds {
   };
   Joint policy_joint(std::size_t i) const { return {28-i}; }
 };
+
+static void check_takeover() {
+  using namespace jljwholebody_deploy;
+  assert(stick_takeover_weight(0.,1.)==0. && stick_takeover_weight(1.,1.)==1.);
+  assert(stick_takeover_weight(.25,1.)>.5);
+  double last=0.;
+  StickStandDamping damping;
+  for (int i=0;i<=2500;++i) {
+    const double t=i*.002, w=stick_takeover_weight(t,1.);
+    assert(last<=w && w<=1.);
+    last=w;
+    const double basic=stick_stand_offset(t,-.04);
+    const double damped=damping.step(t,-.04,.8,true);
+    assert(damped>=basic && damped<=0. && damped-basic<=.0120001);
+    if (t<=.25 || t>=4.5) assert(damped==basic);
+    if (i==500) assert(damped>basic+.011);
+  }
+  damping.reset();
+  assert(damping.step(1.,-.04,1.,false)==-.04);
+  assert(damping.step(1.1,-.04,std::numeric_limits<double>::quiet_NaN(),true)==-.04);
+  assert(damping.step(1.2,0.,1.,true)==0.);
+  assert(damping.step(.4,-.04,0.,true)==-.04);
+  assert(stick_takeover_offset(.5,1.,-.04)==-.04);
+}
+
+static void check_heading() {
+  using jljwholebody_deploy::StickHeading;
+  struct Map : Bounds {
+    Joint policy_joint(std::size_t i) const { return {28-i, -1, 1, i==2 ? -1. : 1.}; }
+  } map;
+  constexpr double pi=3.141592653589793;
+  StickHeading a, b;
+  std::array<double,29> q{}, v{}, other{};
+  auto update=[&](double angle, const char *phase, int frame) {
+    v.fill(0.); other.fill(0.);
+    a.update(v.data(),q.data(),map,std::remainder(pi-.01+angle,2*pi),phase,frame,0.,true);
+    b.update(other.data(),q.data(),map,angle,phase,frame,0.,true);
+    for (unsigned j=0;j<v.size();++j) assert(std::abs(v[j]-other[j])<1e-12);
+  };
+  update(0.,"standing",0);
+  update(.2,"ready",0);
+  assert(v==q);
+  double last=0., peak=0.;
+  for (int t=0;t<750;++t) {
+    update(.2,"walk",195+t%492);
+    for (int j=0;j<29;++j) if(j!=26 && j!=20) assert(v[j]==0.);
+    assert(v[26]==v[20] && std::abs(v[26])<=.04 && std::abs(v[26]-last)<=.008001);
+    if (t<30) assert(v[26]==0.);
+    peak=std::max(peak,std::abs(v[26]));
+    last=v[26];
+  }
+  assert(peak>.02);
+  for (int t=0;t<100;++t) update(.3,"braking",0);
+  assert(v==q);
+  q.fill(.5);
+  for (int t=0;t<100;++t) {
+    update(.3,"restart_transfer",900+t);
+    if (t==0) q.fill(-.5);  // the anchor is captured once
+    for(int j=0;j<29;++j) {
+      assert(v[j]>=0. && v[j]<=.15);
+      if (j<17 || t==99) assert(v[j]==0.);
+    }
+    if (t==20) assert(v[28]>0.);
+  }
+  const auto restart = [&](bool anchor, double lag) {
+    StickHeading controller;
+    q.fill(.1);
+    for (int t=0; t<20; ++t) {
+      v.fill(0.);
+      controller.update(v.data(),q.data(),map,0.,"restart_transfer",900+t,lag,anchor);
+    }
+    return v[28];
+  };
+  assert(restart(false,0.)==0.);
+  assert(std::abs(restart(true,0.)-.034)<1e-9);
+  assert(std::abs(restart(true,1.)-.034)<1e-9);
+  bool caught=false;
+  try { update(std::numeric_limits<double>::infinity(),"walk",350); }
+  catch(const std::runtime_error &) { caught=true; }
+  assert(caught);
+}
 
 static void check_attitude(const YAML::Node &p) {
   constexpr double deg=0.017453292519943295;
@@ -91,6 +173,8 @@ static void check_effort() {
 int main(int argc,char **argv) {
   assert(argc==2);
   auto p=YAML::LoadFile(argv[1]);
+  check_takeover();
+  check_heading();
   check_attitude(p);
   check_effort();
   std::cout<<"PASS stationary bias, raw tilt veto, reset and effort shaping\n";

@@ -40,7 +40,7 @@ def trial(args, viewer=None, initial=None):
  for t in range(1850 if viewer is None else 10**9):
   if t==550:d.qvel[1]+=side
   mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
-  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9]])
+  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9],[math.atan2(r[3],r[0])]])
   if t:
    if feedback:obs[:29],obs[29:58]=buf[max(0,len(buf)-feedback)]
    for j in (4,5,10,11,13,14):obs[j]=stat[7+j];obs[j+29]=stat[36+j]
