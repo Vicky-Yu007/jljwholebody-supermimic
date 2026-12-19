@@ -1,6 +1,6 @@
-> 本文为旧版参考。当前 22000 步分支使用[专用交接流程](README.md)，不要混用以下启动命令。
+> 本文为旧版参考。默认的 22000 步手柄版使用[专用交接流程](README.md)，不要混用以下启动命令。
 
-# JLJ Wholebody
+# JLJ Wholebody 旧版调试资料
 
 JLJ 全身机器人 ROS 2 Humble 工作空间。项目包含机器人模型、DM 电机通信、
 `ros2_control` 调试入口、手柄和 IMU 驱动，以及直接运行 ONNX 策略的正式部署节点。
@@ -43,10 +43,12 @@ JLJ 全身机器人 ROS 2 Humble 工作空间。项目包含机器人模型、DM
 `bringup` 和 `deploy` 是两个互斥的电机控制入口。正式策略部署不需要先启动
 `bringup`；部署 launch 会按参数自行启动手柄和 IMU 节点。
 
-## 3. 构建工作空间
+## 3. 构建旧版工作空间
+
+下面的 `LEGACY_WS` 仅供维护人员指向独立的旧版工作区。请勿在当前手柄版工作区执行这些指令。
 
 ```bash
-cd /home/rx/project/sliouzhou04/jljwholebody
+cd "${LEGACY_WS:?请先指定独立的旧版工作区}"
 source /opt/ros/humble/setup.bash
 colcon build --symlink-install
 source install/setup.bash
@@ -55,15 +57,14 @@ source install/setup.bash
 每个新终端至少需要执行：
 
 ```bash
-cd /home/rx/project/sliouzhou04/jljwholebody
+cd "${LEGACY_WS:?请先指定独立的旧版工作区}"
 source /opt/ros/humble/setup.bash
 source install/setup.bash
 ```
 
-`jljwholebody_deploy` 构建时需要 ONNX Runtime。默认从同级训练仓库
-`unitree_rl_mjlab/deploy/thirdparty/` 查找，也可在构建前设置 `ONNXRUNTIME_ROOT`。
+旧构建可在构建前设置 `ONNXRUNTIME_ROOT`。22000 步手柄版请按[首页构建说明](README.md#install)安装运行库并构建，无需其他训练仓库。
 
-## 4. 正式策略部署
+## 4. 旧版策略部署记录
 
 以下命令均在工作空间根目录执行。默认 LinkX 地址为 `192.168.1.157`，物理网卡为
 `enp8s0`，UDP 起始端口为 `14000`。如果机器人控制机配置不同，应先修改命令参数或
@@ -102,7 +103,7 @@ pgrep -a cannelloni
 
 ```bash
 ros2 launch jljwholebody_deploy deploy.launch.py \
-  config_path:=/home/rx/project/sliouzhou04/jljwholebody/src/jljwholebody_deploy/config/deploy.yaml \
+  "config_path:=$PWD/src/jljwholebody_deploy/config/deploy.yaml" \
   validate_config_only:=true \
   use_joystick:=false \
   use_imu:=false
@@ -122,7 +123,7 @@ pgrep -af 'ros2_control_node|jljwholebody_deploy_node'
 
 ```bash
 ros2 launch jljwholebody_deploy deploy.launch.py \
-  config_path:=/home/rx/project/sliouzhou04/jljwholebody/src/jljwholebody_deploy/config/deploy.yaml \
+  "config_path:=$PWD/src/jljwholebody_deploy/config/deploy.yaml" \
   use_joystick:=true \
   use_imu:=true \
   imu_port:=/dev/dm_imu
@@ -146,21 +147,16 @@ ros2 launch jljwholebody_deploy deploy.launch.py \
 
 ```bash
 ros2 topic echo /deploy/mode
-ros2 topic echo /deploy/status
+ros2 topic echo /deploy/status --full-length
 ros2 topic echo /deploy/errors
 ros2 topic hz /deploy/joint_states
 ros2 topic hz /imu/data
 ros2 topic hz /joy
 ```
 
-正常退出时先按 `A + LB` 回到 `passive`，再在启动终端按 `Ctrl-C`。当前配置的
-`disable_on_exit: true` 会在正常退出路径中失能电机。最后可停止 tunnel：
+先由防跌支撑承重，再进入 `passive` 并退出。逐轴确认失能后，只停止本次启动的网桥。
 
-```bash
-pkill cannelloni
-```
-
-## 5. 当前策略与配置入口
+## 5. 旧版策略与配置入口
 
 | 文件 | 用途 |
 | --- | --- |
@@ -171,8 +167,7 @@ pkill cannelloni
 | `src/jljwholebody_hardware/config/parallel_mechanisms.yaml` | 脚踝、腰部逻辑关节与物理电机的并联绑定 |
 | `src/jljwholebody_bringup/config/controllers.yaml` | `ros2_control` 控制器及 29 个逻辑关节顺序 |
 
-实际生效策略始终以 `active.yaml` 的 `active_profile` 为准，不要根据目录名或旧文档
-猜测。当前可用以下命令查看：
+此处的 `active.yaml` 仅选择 loco 策略。22000 步 SuperMimic 由专用配置的 `danc.bundle_path` 选择。以下命令只查看 loco 配置。
 
 ```bash
 sed -n 's/^active_profile:[[:space:]]*//p' \
@@ -200,7 +195,7 @@ ros2 launch jljwholebody_bringup bringup.launch.py \
 ```bash
 ros2 launch jljwholebody_bringup bringup.launch.py \
   use_mock_hardware:=false \
-  motor_config_path:=/home/rx/project/sliouzhou04/jljwholebody/src/jljwholebody_hardware/config/dm_motor_whole_body.yaml \
+  "motor_config_path:=$PWD/src/jljwholebody_hardware/config/dm_motor_whole_body.yaml" \
   enable_on_activate:=true \
   use_imu:=true \
   imu_port:=/dev/dm_imu

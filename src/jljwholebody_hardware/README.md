@@ -1,5 +1,7 @@
 # jljwholebody_hardware
 
+> SuperMimic 手柄版用[专用电机配置](../jljwholebody_deploy/config/motors_22000.yaml)。[现场操作见仓库首页](../../README.md)，无需另启 ros2_control。
+
 提供全身 DM 电机通信和 `ros2_control` 硬件插件。硬件库同时处理直驱关节、左右脚踝并联机构，以及腰部 pitch/roll 并联机构。
 
 ## 主要组件
@@ -42,7 +44,7 @@
   config_path: waist/waist.yaml
 ```
 
-`config/waist/waist.yaml` 的几何、方向和雅可比实现来自 `/home/rx/project/sliouzhou04/waist_parallel_solver`，已编译进本包，不依赖外部 Python 或 ROS 节点。
+`config/waist/waist.yaml` 的几何、方向和雅可比实现已编译进本包，不依赖外部 Python 或 ROS 节点。
 
 ## ros2_control
 
@@ -70,4 +72,4 @@ bash src/jljwholebody_bringup/scripts/start_can_bridge.sh 192.168.1.157 14000 50
 ```
 
 默认物理网卡为 `enp8s0`，可通过 `ETHERNET_INTERFACE` 环境变量覆盖。完整的实机
-检查、策略校验和正式启动顺序见仓库根目录 [README](../../README.md#4-正式策略部署)。
+检查、策略校验和正式启动顺序见仓库根目录 [22000 步手柄版部署说明](../../README.md)。

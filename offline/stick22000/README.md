@@ -1,5 +1,7 @@
 # 手柄策略 22000 步离线闭环复测
 
+> 本目录保留早期仿真对照。当前手柄版请看[部署首页](../../README.md)和[从 fixed 接管的仿真验收](../stick22000_fixed/README.md)。
+
 在仓库根目录执行命令，结果写入资产目录下新的 check.* 子目录。
 
     bash offline/stick22000/run.sh "/path/to/closed_loop"

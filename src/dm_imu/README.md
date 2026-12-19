@@ -12,16 +12,21 @@ DM IMU 串口驱动。节点配置并解析设备数据，发布 `sensor_msgs/ms
 | `src/bsp_crc.cpp` | 设备协议 CRC 校验 |
 | `src/test_imu.cpp` | `dm_imu_node` 的进程入口 |
 
-## 构建
+## 单独构建驱动
+
+22000 步手柄版已一起构建此驱动。部署请按[仓库首页](../../README.md)操作。
 
 ```bash
-cd /home/rx/project/sliouzhou04/jljwholebody
+cd "$HOME/jlj-stick-22000"
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install --packages-select dm_imu
+colcon build --symlink-install --packages-up-to dm_imu
 source install/setup.bash
+export ROS_LOCALHOST_ONLY=1
 ```
 
-## 运行
+## 仅检查 IMU
+
+先核对 `/dev/serial/by-id/` 中的设备。`/dev/dm_imu` 是示例别名，只有规则与设备序列号匹配且已安装才会出现。驱动默认在启动时向串口发送配置指令，请确保路径指向正确的 IMU。
 
 ```bash
 ros2 run dm_imu dm_imu_node --ros-args \
@@ -33,21 +38,4 @@ ros2 run dm_imu dm_imu_node --ros-args \
 默认发布 `/imu/data` 和 `/imu/status`；设置 `publish_pose:=true` 后还会发布
 `/imu/pose`。设备规则文件为 `config/99-dm-imu.rules`。
 
-全身 bringup 会按需启动同一个节点：
-
-```bash
-ros2 launch jljwholebody_bringup bringup.launch.py \
-  use_mock_hardware:=false use_imu:=true
-```
-
-正式策略部署同样会启动该节点，默认已经启用 IMU：
-
-```bash
-ros2 launch jljwholebody_deploy deploy.launch.py \
-  use_joystick:=true \
-  use_imu:=true \
-  imu_port:=/dev/dm_imu
-```
-
-不要在 bringup/deploy 已启动 IMU 时再单独运行第二个 `dm_imu_node`，否则两个进程会
-争用同一个串口。
+[22000 步现场启动器](../../README.md#live)会根据输入的 IMU 路径启动此驱动。完成独立检查后先按 Ctrl+C 退出，确保没有第二个 IMU 节点占用串口或重复发布消息。实机运行请使用同一个已经核实的路径。

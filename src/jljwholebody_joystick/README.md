@@ -1,5 +1,7 @@
 # jljwholebody_joystick
 
+> 首次部署按[仓库首页](../../README.md)操作。下面的独立节点用于输入检查，实机启动前必须退出，避免重复发布 `/joy`。
+
 `jljwholebody_joystick` 是 JLJ 全身机器人的手柄输入包。它通过 Linux `evdev`
 读取飞智类手柄，并发布标准 `sensor_msgs/msg/Joy` 消息。
 
@@ -11,7 +13,7 @@
 - 消息类型：`sensor_msgs/msg/Joy`
 - 默认发布频率：`50 Hz`
 
-手柄未连接时节点不会阻塞 bringup 或 deploy，而是保持运行并定期尝试重连。
+手柄未连接时输入节点会定期尝试重连。22000 步实机启动需要有效、回中的手柄输入，未连接时不要尝试使能。
 
 ## 主要代码
 
@@ -35,15 +37,16 @@ sudo usermod -aG input "$USER"
 ## 构建
 
 ```bash
-cd /home/rx/project/sliouzhou04/jljwholebody
+cd "$HOME/jlj-stick-22000"
 source /opt/ros/humble/setup.bash
 colcon build --symlink-install --packages-select jljwholebody_joystick
 source install/setup.bash
+export ROS_LOCALHOST_ONLY=1
 ```
 
 ## 单独运行手柄节点
 
-自动检测第一个手柄类输入设备：
+自动检测只适合单个兼容手柄。多个设备匹配时需指定实际设备路径。
 
 ```bash
 ros2 launch jljwholebody_joystick joystick.launch.py
@@ -96,29 +99,20 @@ ros2 launch jljwholebody_bringup bringup.launch.py \
   joystick_device_name:=Flydigi
 ```
 
-## 随正式部署启动
+## SuperMimic 手柄映射
 
-deploy launch 也默认启动手柄节点：
+[专用启动器](../../tools/stick_22000.sh)在现场模式下启动输入节点。[完整操作与异常处理](../../README.md#gamepad)以仓库首页为准。按键分组操作，每组按完全部松开。下表对应[专用配置](../jljwholebody_deploy/config/deploy.stick_22000.yaml)中的 `deployment.joystick`。
 
-```bash
-ros2 launch jljwholebody_deploy deploy.launch.py use_joystick:=true
-```
+| 操作 | 22000 步手柄版行为 |
+|---|---|
+| A + LT | LT 至少 0.5，进入 `fixed` 后等满 5 秒并确认站稳 |
+| 左杆回中，RB + X | 从 `fixed` 进入 SuperMimic，模式名为 `danc`。继续回中等待 `stick_phase=ready` |
+| 左杆前推并保持 | `axes[1]` 为负，`joy_cmd` 第一项达到 0.35 时起步。只支持直行 |
+| 松杆回中 | 前进量低于 0.15 请求收步。正常收步后等 `ready_stopped` 再推。起步准备时提前取消则等 `ready` |
+| A + RB | 旧 loco，手柄版不要使用 |
+| A + LB | 进入低增益 `passive`，支撑减弱，电机可能仍有输出。不能替代硬件急停 |
 
-`jljwholebody_deploy_node` uses the default mapping as follows:
-
-| Input | Deploy function |
-| --- | --- |
-| `A + LB` | Switch to `passive` |
-| `A + LT` | Switch to `fixed` |
-| `A + RB` | Switch to `loco` |
-| D-pad Up, `axes[7] = -1` | Start 50 Hz tracking recording in `loco` |
-| D-pad Down, `axes[7] = +1` | Stop recording and generate reports in `loco` |
-| Left stick Y, `axes[1]` | Forward/back command `lin_x` |
-| Left stick X, `axes[0]` | Lateral command `lin_y` |
-| Right stick X, `axes[2]` | Yaw command |
-
-准确的索引、符号和比例位于 `src/jljwholebody_deploy/config/deploy.yaml` 的
-`deployment.joystick`。
+下方的轴表描述手柄原始消息。此版没有转向、后退、横移或连续调速功能。
 
 ## 参数
 
@@ -166,12 +160,14 @@ ros2 launch jljwholebody_deploy deploy.launch.py use_joystick:=true
 
 ## 检查发布数据
 
-在另一个终端中：
+在另一个终端中使用与发布节点一致的 ROS 环境。
 
 ```bash
+cd "$HOME/jlj-stick-22000"
 source /opt/ros/humble/setup.bash
 source install/setup.bash
-ros2 topic echo /joy
+export ROS_LOCALHOST_ONLY=1
+ros2 topic echo /joy --full-length
 ```
 
 或只查看话题频率：

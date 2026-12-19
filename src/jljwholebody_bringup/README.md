@@ -6,7 +6,7 @@
 
 > **安全提示：** 真实硬件 bringup 和 `jljwholebody_deploy_node` 都会直接控制同一组
 > 电机，二者不能同时运行。正式策略部署请按照仓库根目录
-> [README](../../README.md#4-正式策略部署) 操作。
+> [22000 步手柄版部署说明](../../README.md) 操作。
 
 ## 1. Launch 入口
 
@@ -20,12 +20,12 @@ ros2 launch jljwholebody_bringup bringup.launch.py
 ros2 launch jljwholebody_bringup bringup.launch.py use_mock_hardware:=true
 ```
 
-真实硬件调试（不是正式策略部署）：
+以下命令仅供硬件负责人在仓库根目录调试 ros2_control。22000 步手柄部署请跳过此命令。
 
 ```bash
 ros2 launch jljwholebody_bringup bringup.launch.py \
   use_mock_hardware:=false \
-  motor_config_path:=/home/rx/project/sliouzhou04/jljwholebody/src/jljwholebody_hardware/config/dm_motor_whole_body.yaml \
+  "motor_config_path:=$PWD/src/jljwholebody_hardware/config/dm_motor_whole_body.yaml" \
   enable_on_activate:=true \
   use_imu:=true \
   imu_port:=/dev/dm_imu
