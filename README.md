@@ -364,3 +364,34 @@ source /opt/ros/humble/setup.bash
 - `motor startup blocked` 时核对重复发布者、手柄回中、时间戳、IMU 方向及输入频率。运行期间注意 `/deploy/errors` 和 `~/.jljwholebody/deploy_errors.log`。
 - `Stick feedback older than 10 ms` 表示反馈已超过补偿验证范围。检查总线、线程调度、控制机负载和丢帧。不要放宽阈值继续试走。
 - 回退时先确认断电和控制进程退出。保留故障日志、版本号和现场数据，再换回已验证的整套工作区。不要混用两版模型、配置和驱动。
+
+### 7.1 启动中止诊断
+
+现场中止后先按安全规程处理，确认动力隔离后再查看本轮日志。不要为复现报错反复使能。
+
+```bash
+source "$HOME/jlj-tests/current.bash" || exit
+grep -E 'STICK_WAIT|STICK_ABORT|Enable failed|failed to disable|warmup incomplete' "$R/live.log"
+```
+
+- `STICK_WAIT` 表示正在等待连续 500 ms 的合格输入。启动时瞬间没有发布者可以恢复。超时看 `STICK_ABORT stage=wait` 中的最后一次拦截。
+- 逐轴检查中止时，`reason` 是第一个不满足的条件。`check_ros_ns` 是检查附近的 ROS 时间，最终日志还要等退出清理才会打印。`completed` 是已完成步骤数，`axis_index` 从 0 开始，`previous_ms` 是上一步总耗时。输入检查在该轴命令之前，不能据此判定该轴损坏。若为 `motor_feedback`，则该轴命令已经尝试，详情看同一行结尾。
+- `joy_source_age_ms` 和 `imu_source_age_ms` 表示回调处理时消息头已经过期或时间超前。`callback_age_ms` 表示距离最近有效回调的时间。还会区分发布者数量、缺帧、按键、摇杆、四元数、倾角和角速度。清理时若出现 `disable: no feedback received`，不能确认对应电机已失能。
+
+### 7.2 离线复测单轴等待和手柄超时
+
+逐轴启动时，驱动收到首个匹配的状态帧就返回。状态不符或故障会立即失败。没有有效反馈时，仍按原来的单轴 100 ms 超时和 64 帧上限处理，不跳过缺失的电机。内核接收时间戳用于排除发命令前已经到达主机的旧帧。协议没有事务序号，无法据此识别仍在网桥中延迟的同 ID 回包。手柄 100 ms、IMU 40 ms 的启动检查和运行时保护保持不变。
+
+下面的脚本分两步测试。先把驱动接到进程内的 Unix 套接字对，模拟 2 ms 回包，测量 29 次等待。再向随机命名的本机话题发送回中手柄和直立 IMU，让已构建的部署节点逐轴模拟等待。节点使用 `stick_inputs_only`，在创建电机管理器前退出。
+
+```bash
+# 在已构建的仓库根目录运行。不启动真实手柄、IMU 或电机节点。
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+export ROS_LOCALHOST_ONLY=1
+/usr/bin/python3 -B tools/diagnose_startup_timing.py
+```
+
+可选用已结束的 SQLite 录包复测。在上述 Python 命令后追加 `--bag-db 文件.db3 --start-ns 起始时间戳`。选一段手柄回中、IMU 稳定的 5 秒窗口，用录包接收时间的纳秒整数指定起点。脚本只读取该窗口的 `/joy` 和 `/imu/data`，整体平移时间戳后在随机测试话题上重放，不向原话题发布。
+
+每组测三次。0 ms、实测最大等待向上取整和 10 ms 组应通过 29 轴及末尾复核。99 ms 组模拟旧阻塞，可能出现 `STICK_ABORT reason=joy_source_age_ms=...`。这里的 `drive=0` 表示模拟，结果随主机调度变化。通过仅说明本次输入时序检查通过，无法确认真机 CAN 回包、失能状态或是否可以上机。

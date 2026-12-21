@@ -59,6 +59,8 @@ public:
   void remember_state(const MotorState & state);
 
 private:
+  std::optional<MotorState> receive_feedback(
+    const CanFrame * request, std::chrono::milliseconds timeout);
   std::optional<RegisterReply> wait_for_register_reply(
     uint8_t expected_opcode,
     uint8_t expected_register_id,

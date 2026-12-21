@@ -2,6 +2,7 @@
 #define JLJWHOLEBODY_HARDWARE__SOCKETCAN_TRANSPORT_HPP_
 
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,14 +24,21 @@ public:
 
   const std::string & interface_name() const;
   void send(const CanFrame & frame);
+  // With a request, serialize the write and reply and exclude already queued frames.
+  // The predicate runs under the interface lock and must not call back into the transport.
+  bool receive_matching(
+    const CanFrame * request, std::chrono::milliseconds timeout,
+    const std::function<bool(const CanFrame &)> & matches);
   std::optional<CanFrame> receive(std::chrono::milliseconds timeout);
   std::vector<CanFrame> receive_available(
     std::chrono::milliseconds first_timeout,
     size_t max_frames = 128U);
 
 private:
+  void send_unlocked(const CanFrame & frame) const;
   bool wait_readable(std::chrono::milliseconds timeout) const;
-  CanFrame read_frame_unlocked() const;
+  CanFrame read_frame_unlocked(
+    const std::chrono::system_clock::time_point * not_before = nullptr) const;
 
   int socket_fd_ {-1};
   std::string interface_name_;

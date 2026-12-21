@@ -29,7 +29,8 @@ def check(positive):
                 sample.orientation.w=1.
                 stamp=src.get_clock().now().to_msg()
                 joy.header.stamp=stamp
-                sample.header.stamp=stamp
+                # Separate objects so injecting a stale IMU stamp cannot age the joystick.
+                sample.header.stamp=src.get_clock().now().to_msg()
                 if not positive:
                     if t<2: joy.axes[1]=-1.
                     elif t<4: sample.orientation.w=0.
@@ -37,6 +38,7 @@ def check(positive):
                     elif t<8: sample.orientation.x=1.
                     elif t<10: joy.axes=[]
                     elif t<12: joy.buttons[2]=1
+                    elif t<13.5: joy.header.stamp.sec-=2
                     else: sample.header.stamp.sec-=2
                 pad.publish(joy)
                 imu.publish(sample)
@@ -50,6 +52,12 @@ def check(positive):
     expected='PASS neutral gamepad and upright IMU' if positive else 'motor startup blocked'
     if connected is None or proc.returncode!=int(not positive) or expected not in text:
         sys.exit('ROS prearm failed: '+text[-750:])
+    if not positive:
+        for reason in ('joy_axis[1]', 'imu_norm2=', 'gyro_nonfinite', 'tilt_deg=',
+                       'joy_shape', 'joy_button[2]', 'joy_source_age_ms=', 'imu_source_age_ms=',
+                       'STICK_ABORT stage=wait', 'check_ros_ns='):
+            if reason not in text:
+                sys.exit(f'Missing startup reason {reason} in {log}')
     print('PASS ROS synthetic '+('stable neutral inputs' if positive else 'held / bad IMU / tilt / malformed / stale inputs blocked'))
 
 try:

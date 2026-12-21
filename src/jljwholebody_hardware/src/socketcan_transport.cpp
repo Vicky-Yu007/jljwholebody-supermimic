@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -34,6 +35,16 @@ SocketCanTransport::SocketCanTransport(const std::string & interface_name)
         sizeof(enable_can_fd)) < 0)
   {
     const auto message = "Failed to enable CAN FD on " + interface_name_ + ": " + std::strerror(errno);
+    ::close(socket_fd_);
+    socket_fd_ = -1;
+    throw std::runtime_error(message);
+  }
+
+  // The kernel timestamps the incoming packet, not the later userspace decode.
+  int timestamps = 1;
+  if (::setsockopt(socket_fd_, SOL_SOCKET, SO_TIMESTAMPNS, &timestamps, sizeof(timestamps)) < 0) {
+    const auto message = "Failed to enable RX timestamps on " + interface_name_ +
+      ": " + std::strerror(errno);
     ::close(socket_fd_);
     socket_fd_ = -1;
     throw std::runtime_error(message);
@@ -76,7 +87,11 @@ const std::string & SocketCanTransport::interface_name() const
 void SocketCanTransport::send(const CanFrame & frame)
 {
   std::lock_guard<std::mutex> lock(io_mutex_);
+  send_unlocked(frame);
+}
 
+void SocketCanTransport::send_unlocked(const CanFrame & frame) const
+{
   struct canfd_frame native {};
   native.can_id = frame.is_extended_id ? (frame.arbitration_id | CAN_EFF_FLAG) : frame.arbitration_id;
   if (frame.bitrate_switch) {
@@ -91,6 +106,39 @@ void SocketCanTransport::send(const CanFrame & frame)
     throw std::runtime_error(
             "Failed to send CAN frame on " + interface_name_ + ": " + std::strerror(errno));
   }
+}
+
+bool SocketCanTransport::receive_matching(
+  const CanFrame * request, const std::chrono::milliseconds timeout,
+  const std::function<bool(const CanFrame &)> & matches)
+{
+  using namespace std::chrono;
+  std::lock_guard<std::mutex> lock(io_mutex_);
+  // SCM_TIMESTAMPNS uses CLOCK_REALTIME. Only use that clock for frame ordering.
+  const auto before_write = system_clock::now();
+  if (request) {
+    send_unlocked(*request);
+  }
+  const auto deadline = steady_clock::now() + timeout;
+  const bool timed = timeout.count() > 0;
+  // Preserve the single-axis 64-frame cap. Unrelated frames never restart the timer.
+  for (size_t i = 0; i < 64U; ++i) {
+    const auto now = steady_clock::now();
+    if (timed && now >= deadline) {
+      break;
+    }
+    if (!wait_readable(timed ? ceil<milliseconds>(deadline - now) : milliseconds(0))) {
+      break;
+    }
+    const auto frame = read_frame_unlocked(request ? &before_write : nullptr);
+    if (timed && steady_clock::now() >= deadline) {
+      break;
+    }
+    if (frame.size && matches(frame)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::optional<CanFrame> SocketCanTransport::receive(const std::chrono::milliseconds timeout)
@@ -160,15 +208,54 @@ bool SocketCanTransport::wait_readable(const std::chrono::milliseconds timeout) 
   return rc > 0 && (pfd.revents & POLLIN) != 0;
 }
 
-CanFrame SocketCanTransport::read_frame_unlocked() const
+CanFrame SocketCanTransport::read_frame_unlocked(
+  const std::chrono::system_clock::time_point * not_before) const
 {
   struct canfd_frame native {};
-  const auto bytes_read = ::read(socket_fd_, &native, sizeof(native));
+  ssize_t bytes_read;
+  if (not_before) {
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(timespec))] {};
+    struct iovec iov {&native, sizeof(native)};
+    struct msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    bytes_read = ::recvmsg(socket_fd_, &msg, MSG_DONTWAIT);
+    if (bytes_read >= 0) {
+      if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+        return {};
+      }
+      bool fresh = false;
+      for (auto * c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+          c->cmsg_len >= CMSG_LEN(sizeof(timespec)))
+        {
+          timespec ts {};
+          std::memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+          const auto rx = std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+          fresh = rx >= not_before->time_since_epoch();
+          break;
+        }
+      }
+      if (!fresh) {
+        return {};
+      }
+    }
+  } else {
+    bytes_read = ::read(socket_fd_, &native, sizeof(native));
+  }
   if (bytes_read < 0) {
     throw std::runtime_error(
             "Failed to read CAN frame on " + interface_name_ + ": " + std::strerror(errno));
   }
 
+  if ((bytes_read != CAN_MTU && bytes_read != CANFD_MTU) ||
+    native.len > (bytes_read == CAN_MTU ? CAN_MAX_DLEN : CANFD_MAX_DLEN) ||
+    (native.can_id & (CAN_RTR_FLAG | CAN_ERR_FLAG)))
+  {
+    return {};
+  }
   CanFrame frame;
   frame.arbitration_id = native.can_id & CAN_EFF_MASK;
   frame.is_extended_id = (native.can_id & CAN_EFF_FLAG) != 0;

@@ -220,15 +220,35 @@ bool DmMotorDriver::switch_mode(const MotorMode mode, const std::chrono::millise
 
 std::optional<MotorState> DmMotorDriver::wait_for_feedback(const std::chrono::milliseconds timeout)
 {
-  const auto frames = transport_->receive_available(timeout, 64U);
-  for (const auto & frame : frames) {
-    if (const auto state = protocol::decode_feedback_frame(frame, config_)) {
-      remember_state(*state);
-      return state;
-    }
-  }
+  return receive_feedback(nullptr, timeout);
+}
 
-  return std::nullopt;
+std::optional<MotorState> DmMotorDriver::receive_feedback(
+  const CanFrame * request, const std::chrono::milliseconds timeout)
+{
+  std::optional<MotorState> state;
+  transport_->receive_matching(request, timeout, [&](const CanFrame & frame) {
+      if (frame.is_extended_id || frame.size < 7U || frame.size > 8U) {
+        return false;
+      }
+      // Register responses share the master ID and can resemble disabled feedback.
+      // Check the header even if the register payload itself is truncated.
+      const uint32_t register_id = frame.data[0] | (uint32_t{frame.data[1]} << 8U);
+      const auto opcode = frame.data[2];
+      if (register_id == config_.can_id &&
+        (opcode == protocol::kRegisterReadOpcode || opcode == protocol::kRegisterWriteOpcode ||
+        opcode == protocol::kStoreParametersOpcode))
+      {
+        return false;
+      }
+      // Stop on the FIRST matching state, including faults and unexpected status.
+      state = protocol::decode_feedback_frame(frame, config_);
+      return state.has_value();
+    });
+  if (state) {
+    remember_state(*state);
+  }
+  return state;
 }
 
 void DmMotorDriver::remember_state(const MotorState & state)
@@ -303,8 +323,7 @@ MotorCommandResult DmMotorDriver::send_control_and_wait(
   const MotorStatus success_status,
   const std::chrono::milliseconds timeout)
 {
-  transport_->send(frame);
-  return build_feedback_result(action, wait_for_feedback(timeout), success_status);
+  return build_feedback_result(action, receive_feedback(&frame, timeout), success_status);
 }
 
 }  // namespace jljwholebody_hardware::dm_motor

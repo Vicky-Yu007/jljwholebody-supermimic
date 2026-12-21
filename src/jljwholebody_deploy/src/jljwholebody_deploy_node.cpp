@@ -1077,6 +1077,7 @@ public:
     declare_parameter<bool>("validate_config_only", false);
     declare_parameter<bool>("stick_22000_live", false);
     declare_parameter<bool>("stick_inputs_only", false);
+    declare_parameter<int>("stick_input_test_delay_ms", 0);
   }
 
   ~JljWholebodyDeployNode() override
@@ -1095,6 +1096,10 @@ public:
       std::filesystem::path(config_.danc_bundle_path).filename() == "stick_22000" ||
       std::filesystem::path(config_.config_path).filename() == "deploy.stick_22000.yaml";
     const bool inputs_only = get_parameter("stick_inputs_only").as_bool();
+    const auto test_delay = get_parameter("stick_input_test_delay_ms").as_int();
+    if (test_delay < 0 || test_delay > 200 || (test_delay != 0 && !inputs_only)) {
+      throw std::runtime_error("Test delay requires non-driving stick_inputs_only (0..200 ms)");
+    }
     if (inputs_only && (!handoff || live || offline)) {
       throw std::runtime_error("stick_inputs_only is a dedicated non-driving test");
     }
@@ -1199,7 +1204,7 @@ public:
     if (live) initialize_policy_runtime(true);
     if (inputs_only) {
       // Exercise the same pre-arm sequence without constructing a CAN transport.
-      wait_for_stick_inputs(false);
+      wait_for_stick_inputs(false, std::chrono::milliseconds(test_delay));
       RCLCPP_INFO(get_logger(), "PASS neutral gamepad and upright IMU; hardware was not opened.");
       validation_complete_ = true;
       return;
@@ -2492,6 +2497,34 @@ private:
     sample.valid = false;
     sample.angular_velocity[1] = 0.;
     require(!stick_imu_ready(sample, check_time), "reject missing IMU at takeover");
+    // Guard diagnostics must not change the acceptance boundaries.
+    latest_imu_=sample;
+    latest_imu_.valid=true;
+    latest_joy_.stamp=check_time;
+    latest_joy_.axes.assign(8,0.F);
+    latest_joy_.buttons.assign(10,0);
+    const auto gate = [&]() { return startup_block(check_time,1,1).value_or(""); };
+    require(!startup_block(check_time,1,1), "neutral allowed");
+    require(startup_block(check_time,0,1).has_value() &&
+            startup_block(check_time,1,2).has_value(), "publisher counts");
+    latest_joy_.stamp-=std::chrono::milliseconds(100);
+    latest_imu_.stamp-=std::chrono::milliseconds(40);
+    require(!startup_block(check_time,1,1), "input age limits inclusive");
+    latest_joy_.stamp-=std::chrono::microseconds(1);
+    require(gate().find("joy_callback_age_ms=")==0, "gamepad callback timeout reason");
+    latest_joy_.stamp=check_time;
+    latest_imu_.stamp-=std::chrono::microseconds(1);
+    require(gate().find("imu_callback_age_ms=")==0, "IMU callback timeout reason");
+    latest_imu_.stamp=check_time;
+    latest_imu_.angular_velocity[0]=.25;
+    require(!startup_block(check_time,1,1), "gyro limit inclusive");
+    latest_imu_.angular_velocity[0]=.251;
+    require(gate().find("gyro_rad_s=")==0, "gyro reason");
+    latest_imu_.angular_velocity[0]=0;
+    latest_joy_.axes[1]=.15F;
+    require(gate().find("joy_axis[1]")==0, "axis limit exclusive");
+    latest_joy_.axes[1]=0;
+    RCLCPP_INFO(get_logger(), "PASS startup diagnostic boundaries");
     last_error_message_ = "offline repeated fault";
     last_error_time_ = SteadyClock::now();
     report_fault("offline repeated fault", true);
@@ -2900,7 +2933,7 @@ private:
     return true;
   }
 
-  // Pre-arm only. No control thread, CAN transport or enable packet exists yet.
+  // No control thread during pre-arm. In live mode each successful step can energize an axis.
   template<typename Check, typename Enable>
   static void guarded_stick_start(Check permitted, Enable enable)
   {
@@ -2924,8 +2957,63 @@ private:
            std::hypot(imu.angular_velocity[0], imu.angular_velocity[1], imu.angular_velocity[2]) <= .25;
   }
 
-  void wait_for_stick_inputs(bool drive)
+  // Only the single-threaded preflight executor collects these fields. The ROS header
+  // age at callback entry and the steady-clock time since callback are distinct gates.
+  struct StartupTrace {
+    bool active = false;
+    double joy_source_ms = 0, imu_source_ms = 0;
+    std::string joy_issue = "joy_missing", imu_issue = "imu_missing";
+  } startup_trace_;
+
+  std::optional<std::string> startup_block(
+    SteadyClock::time_point stamp, size_t joy_pubs, size_t imu_pubs) const
   {
+    const auto & joy = latest_joy_;
+    const auto & imu = latest_imu_;
+    const auto ms = [](auto dt) {return std::chrono::duration<double,std::milli>(dt).count();};
+    if (joy_pubs != 1 || imu_pubs != 1) {
+      return "publisher_count joy=" + std::to_string(joy_pubs) +
+             " imu=" + std::to_string(imu_pubs) + " expected=1_each";
+    }
+    if (!joy.valid) return startup_trace_.joy_issue;
+    if (!imu.valid) return startup_trace_.imu_issue;
+    if (stamp-joy.stamp > std::chrono::milliseconds(100)) {
+      return "joy_callback_age_ms=" + std::to_string(ms(stamp-joy.stamp)) + " max=100";
+    }
+    if (!stick_imu_ready(imu,stamp)) {
+      if (stamp < imu.stamp || stamp-imu.stamp > std::chrono::milliseconds(40) ||
+          stamp-imu.stamp > to_steady_duration(config_.loop.imu_timeout_s)) {
+        return "imu_callback_age_ms=" + std::to_string(ms(stamp-imu.stamp)) +
+               " range=0.." + std::to_string(std::min(40.,1000.*config_.loop.imu_timeout_s));
+      }
+      const double n=imu.orientation.length2();
+      if (!std::isfinite(n) || n<1e-12) return "imu_norm2=" + std::to_string(n) + " min=1e-12";
+      const float z=compute_projected_gravity(imu.orientation)[2];
+      if (!(z <= -.9961947F)) {
+        return "tilt_deg=" + std::to_string(std::acos(std::clamp(-double(z),-1.,1.))/kDegreesToRadians) +
+               " max_approx=5 gravity_z=" + std::to_string(z);
+      }
+      const auto & w=imu.angular_velocity;
+      return "gyro_rad_s=" + std::to_string(std::hypot(w[0],w[1],w[2])) + " max=0.25";
+    }
+    for (size_t i=0; i<joy.axes.size(); ++i) {
+      if (!(std::abs(joy.axes[i])<.15F)) {
+        return "joy_axis[" + std::to_string(i) + "]=" + std::to_string(joy.axes[i]) + " abs_must_be<0.15";
+      }
+    }
+    for (size_t i=0; i<joy.buttons.size(); ++i) {
+      if (joy.buttons[i]!=0) {
+        return "joy_button[" + std::to_string(i) + "]=" + std::to_string(joy.buttons[i]) + " expected=0";
+      }
+    }
+    return std::nullopt;
+  }
+
+  void wait_for_stick_inputs(bool drive, std::chrono::milliseconds test_delay = std::chrono::milliseconds(0))
+  {
+    if (test_delay.count() && (drive || motor_manager_)) {
+      throw std::logic_error("Input test requires no CAN transport");
+    }
     if (drive && (!motor_manager_ || motor_names_.size()!=29 ||
         !get_parameter("stick_22000_live").as_bool() || !config_.loop.enable_on_start)) {
       throw std::logic_error("Invalid live stick enable request");
@@ -2935,36 +3023,82 @@ private:
     auto since = SteadyClock::now();
     rclcpp::executors::SingleThreadedExecutor preflight;
     preflight.add_node(get_node_base_interface());
+    startup_trace_.active=true;
+    std::string reason, last_block;
+    auto next_report = SteadyClock::now();
+    auto previous_ms = 0.;
+    size_t completed = 0;
     const auto permitted = [&]() {
-        if (!rclcpp::ok()) return false;
+        if (!rclcpp::ok()) { reason="ros_shutdown"; return false; }
         preflight.spin_some(std::chrono::milliseconds(3));
-        const auto now = SteadyClock::now();
-        const auto & joy = latest_joy_;
-        const auto & imu = latest_imu_;
-        return rclcpp::ok() && joy_sub_->get_publisher_count()==1 && imu_sub_->get_publisher_count()==1 &&
-          joy.valid && imu.valid && now-joy.stamp<=std::chrono::milliseconds(100) &&
-          stick_imu_ready(imu, now) &&
-          std::all_of(joy.axes.begin(),joy.axes.end(),[](float x){return std::abs(x)<.15F;}) &&
-          std::all_of(joy.buttons.begin(),joy.buttons.end(),[](int x){return x==0;});
+        const auto stamp = SteadyClock::now();
+        if (!rclcpp::ok()) { reason="ros_shutdown"; return false; }
+        const auto jp=joy_sub_->get_publisher_count();
+        const auto ip=imu_sub_->get_publisher_count();
+        const auto blocked=startup_block(stamp,jp,ip);
+        reason=blocked.value_or("");
+        return !blocked.has_value();
+      };
+    const auto detail = [&]() {
+        std::ostringstream out;
+        out << "reason=" << reason << " check_ros_ns=" << now().nanoseconds()
+            << " joy_source_ms=" << startup_trace_.joy_source_ms
+            << " imu_source_ms=" << startup_trace_.imu_source_ms;
+        return out.str();
       };
     while (rclcpp::ok() && SteadyClock::now()<deadline) {
       if (!permitted()) {
         since=SteadyClock::now();
+        last_block=detail();
+        if (since>=next_report) {
+          RCLCPP_WARN(get_logger(),"STICK_WAIT %s",last_block.c_str());
+          next_report=since+std::chrono::milliseconds(500);
+        }
       } else if (SteadyClock::now()-since>=std::chrono::milliseconds(500)) {
-        // Never retry a partial enable. shutdown_runtime disables the group on any exception.
-        guarded_stick_start(permitted, [&](size_t axis) {
-            if (!drive) return;
-            enabled_by_node_=true;
-            const auto result=motor_manager_->enable_motor(
-              motor_names_.at(axis),std::chrono::milliseconds(config_.loop.lifecycle_timeout_ms));
-            if (!result.success) throw std::runtime_error("Enable failed: "+result.name+" "+result.message);
-          });
+        // No IO between successful checks. Preserve trigger time before shutdown_runtime
+        // attempts to disable the group and the outer catch prints the final error.
+        try {
+          guarded_stick_start(permitted, [&](size_t axis) {
+              const auto begin=SteadyClock::now();
+              if (drive) {
+                enabled_by_node_=true;
+                const auto result=motor_manager_->enable_motor(
+                  motor_names_.at(axis),std::chrono::milliseconds(config_.loop.lifecycle_timeout_ms));
+                if (!result.success) {
+                  const double elapsed=std::chrono::duration<double,std::milli>(SteadyClock::now()-begin).count();
+                  reason="motor_feedback elapsed_ms="+std::to_string(elapsed)+
+                    " timeout_ms="+std::to_string(config_.loop.lifecycle_timeout_ms);
+                  throw std::runtime_error("Enable failed: "+result.name+" "+result.message);
+                }
+              } else if (test_delay.count()) {
+                std::this_thread::sleep_for(test_delay);
+              }
+              previous_ms=std::chrono::duration<double,std::milli>(SteadyClock::now()-begin).count();
+              ++completed;
+            });
+        } catch (const std::exception & ex) {
+          std::ostringstream out;
+          if (reason.empty()) reason="startup_exception";
+          out << "STICK_ABORT " << detail() << " drive=" << drive << " completed=" << completed;
+          if (completed<motor_configs_.size()) {
+            out << " axis_index=" << completed << " motor=" << motor_configs_[completed].name;
+          } else {
+            out << " stage=post_check";
+          }
+          if (completed) {
+            out << " previous_motor=" << motor_configs_[completed-1].name << " previous_ms=" << previous_ms;
+          }
+          throw std::runtime_error(out.str()+" | "+ex.what());
+        }
+        startup_trace_.active=false;
         preflight.remove_node(get_node_base_interface());
         return;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
-    throw std::runtime_error("No stable neutral gamepad / upright IMU interval; motor startup blocked");
+    throw std::runtime_error(std::string("STICK_ABORT stage=wait reason=")+
+      (rclcpp::ok()?"no_stable_500ms":"ros_shutdown")+" last_block={"+last_block+
+      "} | No stable neutral gamepad / upright IMU interval; motor startup blocked");
   }
 
   void on_joy(const sensor_msgs::msg::Joy::SharedPtr message)
@@ -2979,6 +3113,24 @@ private:
     if (stick_) {
       const auto age=(now()-rclcpp::Time(message->header.stamp)).seconds();
       snapshot.valid = snapshot.valid && age>=0 && age<=.1;
+      if (startup_trace_.active) {
+        startup_trace_.joy_source_ms=age*1000.;
+        if (!snapshot.valid) {
+          if (snapshot.axes.size()<5 || snapshot.buttons.size()<6) {
+            startup_trace_.joy_issue="joy_shape axes="+std::to_string(snapshot.axes.size())+
+              " buttons="+std::to_string(snapshot.buttons.size())+" min=5/6";
+          } else {
+            startup_trace_.joy_issue="joy_source_age_ms="+std::to_string(age*1000.)+" range=0..100";
+            for (size_t i=0;i<snapshot.axes.size();++i) {
+              const auto x=snapshot.axes[i];
+              if (!std::isfinite(x) || std::abs(x)>1.001F) {
+                startup_trace_.joy_issue="joy_invalid_axis["+std::to_string(i)+"]="+std::to_string(x);
+                break;
+              }
+            }
+          }
+        }
+      }
     }
     if (!snapshot.valid) {
       snapshot.buttons.clear();
@@ -3009,9 +3161,19 @@ private:
       message->orientation.z,
       message->orientation.w);
     const double source_age=stick_ ? (now()-rclcpp::Time(message->header.stamp)).seconds() : 0.0;
+    if (startup_trace_.active) startup_trace_.imu_source_ms=source_age*1000.;
     if (source_age<0 || source_age>.04 || !std::isfinite(raw_orientation.length2()) || raw_orientation.length2() < 1e-12 ||
         !std::isfinite(message->angular_velocity.x) || !std::isfinite(message->angular_velocity.y) ||
         !std::isfinite(message->angular_velocity.z)) {
+      if (startup_trace_.active) {
+        if (source_age<0 || source_age>.04) {
+          startup_trace_.imu_issue="imu_source_age_ms="+std::to_string(source_age*1000.)+" range=0..40";
+        } else if (!std::isfinite(raw_orientation.length2()) || raw_orientation.length2()<1e-12) {
+          startup_trace_.imu_issue="imu_norm2="+std::to_string(raw_orientation.length2())+" min=1e-12";
+        } else {
+          startup_trace_.imu_issue="gyro_nonfinite";
+        }
+      }
       {
         std::lock_guard<std::mutex> guard(imu_mutex_);
         latest_imu_.valid = false;
