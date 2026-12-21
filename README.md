@@ -1,6 +1,8 @@
 # JLJ 全身机器人 · 原行走策略与 SuperMimic 手柄版 22000 步
 
-> **离线候选，暂缓上机。** 请先读[三次现场切换复盘、仿真结果与复现步骤](offline/stick22000_fixed/README.incident.md)。此分支尚未验证实物 IMU 安装方向和电机反馈时序。下方历史数据与现场操作流程不能作为本次上机许可。
+**默认分支已包含 22000 步手柄版和 IMU 修正，直接克隆即可。** 下次去实验室只排查 IMU 和电机时，先看 [1.1 克隆](#install)，再做 [不使能电机的一键检测](#bench22000)。在已准备好的仓库根目录运行 `bash tools/check22000.sh`，先看左肩 yaw 的结果。
+
+> **暂缓上机。** 请先读[三次现场切换复盘、仿真结果与复现步骤](offline/stick22000_fixed/README.incident.md)。此分支尚未验证实物 IMU 安装方向和电机反馈时序。下方历史数据与现场操作流程不能作为本次上机许可。
 
 本分支保留两套独立策略。每轮在终端 A 选一套，进入 `fixed` 后只接受该套的行走组合键。本次仅调整 `stick22000` 的姿态解读和接管控制，`loco` 仅用于对照。
 
@@ -15,7 +17,9 @@
 
 两套策略沿用各自的 C++ 配置和模型。部署用的 ONNX、22000 权重分卷、2300 帧参考和配套控制配置均在仓库内。首次使用或更新版本时，用新目录构建并检查。单独复制 ONNX 不会更新控制与反馈补偿。
 
-## 现场顺序速查
+## 后续部署顺序速查
+
+只做[无使能检测](#bench22000)时，不执行此表中的部署流程。
 
 在**同一台控制电脑、同一用户**下开三个本地 Bash 终端。先退出 Conda，不加载其他机器人工作区。以下按时间顺序分段执行，**不要把整页一起粘贴**。任何一步失败都先停下排查。
 
@@ -49,21 +53,83 @@ sudo apt-get install -y git
 
 ```bash
 test ! -e "$HOME/jlj-stick-22000" || { echo "请换新目录"; exit 1; }
-git clone --branch review/stick-22000-imu-handoff https://github.com/Vicky-Yu007/jljwholebody-supermimic.git "$HOME/jlj-stick-22000" || exit
+git clone https://github.com/Vicky-Yu007/jljwholebody-supermimic.git "$HOME/jlj-stick-22000" || exit
 cd "$HOME/jlj-stick-22000" || exit
 git log -1 --oneline
 head -n 1 README.md
-ls tools/{one_policy.sh,one_policy.py,one_policy_pad.py,stick_22000.sh,new_trial.sh,record_handoff.sh,handoff_qos.yaml,extract_handoff.py,test_extract_handoff.py} src/jljwholebody_deploy/config/deploy.stick_22000.yaml
+ls tools/{check22000.sh,one_policy.sh,one_policy.py,one_policy_pad.py,stick_22000.sh,new_trial.sh,record_handoff.sh,handoff_qos.yaml,extract_handoff.py,test_extract_handoff.py} src/jljwholebody_deploy/config/deploy.stick_22000.yaml
 ```
 
 确认标题含「SuperMimic 手柄版 22000 步」，且列出的工具和配置都存在。记录上面的提交号，便于复现实验。以前克隆的目录不会随 GitHub 默认分支变化而自动更新。
 
-### 1.2 安装依赖
+<a name="bench22000"></a>
+
+### 1.1a 只检查 IMU 和 29 轴通信，不使能电机
+
+**下次到实验室，做完这一节就停止。** 只用一个普通用户终端，无需手柄、ONNX、训练文件或部署节点。不要启动 `--live`，不要按策略切换键。下方的三个部署终端属于后续独立流程。
+
+#### 新克隆后准备一次
+
+完成 [1.1 克隆](#install) 后，在仓库根目录运行。已有相同版本构建的工作区可以先运行最后两条命令。两条都通过就不用重新编译。这里用 Ubuntu 22.04 和 ROS 2 Humble，先退出 Conda。
+
+```bash
+(
+set -eo pipefail
+source /opt/ros/humble/setup.bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake python3-colcon-common-extensions python3-yaml \
+  iproute2 kmod procps psmisc tcpdump libboost-dev ros-humble-ament-cmake \
+  ros-humble-rclcpp ros-humble-rclpy ros-humble-geometry-msgs ros-humble-sensor-msgs \
+  ros-humble-std-msgs ros-humble-tf2
+colcon build --symlink-install --packages-up-to dm_imu \
+  --cmake-args -DPython3_EXECUTABLE=/usr/bin/python3 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+bash src/jljwholebody_bringup/scripts/build_cannelloni.sh
+bash tools/check22000.sh --self-test
+bash tools/check22000.sh --check-build
+)
+```
+
+`--self-test` 用模拟数据检查判定逻辑，末尾应显示 `OK`。`--check-build` 检查当前目录的驱动、网桥、配置和工具，末尾应显示 `PASS`。这两条命令都不会打开硬件。如果换了克隆目录，请在新目录构建，勿从其他工作区复制二进制文件。
+
+#### 每次到现场
+
+1. 先让独立工装承重，确认急停可用、现场有人监护。按实验室规程隔离电机动力。断电接好 IMU 和网线，禁止带电插拔。关闭部署、其他控制程序、手柄节点、IMU 节点、录包回放和其他 CAN 读写工具。检查其他控制机也已退出。
+2. 只接一台 DM-IMU-L1，确认普通用户有串口读写权限。驱动使用 921600 波特率，关闭配置与保存，要求设备已连续输出约 1000 Hz 的加速度、角速度和欧拉角。识别不到或有多个匹配设备时，核对 `ls -l /dev/serial/by-id/`，不要猜串口。
+3. 现场使用独立有线网卡，本机 `192.168.1.158` 直连 LinkX `192.168.1.157`，UDP 14000–14003。用 `ip route get 192.168.1.157` 核对。脚本按路由识别网卡，不更改网卡地址或路由。无需预先开网桥。
+
+在仓库根目录运行下面这一条，保持终端交互。不要给整条命令加 `sudo`，不要用管道自动回答提示。
+
+```bash
+bash tools/check22000.sh
+```
+
+- **IMU 两轮**。每轮中立时按回车，等屏幕提示。先前倾，再单独向机器人自身右侧倾。每轮约 10 秒，依次保持中立、缓慢倾斜约 3°、保持、缓慢回中、保持中立。仅用可控工装调整，禁止徒手推晃或扶住机器人。不能安全调整就输入 `s` 跳过该轮，两轮都跳过仍可单查 CAN，整体验收会记作未完成。输入 `q` 可退出。
+- **CAN 状态读取**。回到中立、锁定支撑。按现场规程确认通信电源可用、驱动已失能且不会产生驱动力。无法做到时退出，勿为获得回复解除安全隔离。回车核对网卡和地址。确认无其他控制器、急停可用后才手动输入大写 `CAN`。其他输入结束，不发查询。按提示输入本机 sudo 密码，仅用于限时抓包和必要的临时虚拟接口管理。
+- **等到打印结果文件**。脚本复用通过核对的四路网桥，或临时建立四路隧道，结束时只清理本次创建的资源。CAN 抓包约 26 秒。按 Ctrl+C 可中止。若显示已使能、故障或未知状态，按现场规程立即处理，脚本不会代替急停或发送失能指令。
+
+[检测脚本](tools/bench22000/bench.py)按[本版电机表](src/jljwholebody_deploy/config/motors_22000.yaml)逐轴主动查询状态。只允许固定的 CAN FD 状态请求（仲裁 ID `0x7FF`，数据含目标 ID 和 `0xCC`），接收普通 CAN 或 CAN FD 回复。不发运动、使能、失能、清错、校零或写参数命令。发现其他流量、已使能、故障、错误帧或抓包中断会停止查询。某轴超时会记录未回，若当前轮能完成则不再开始下一轮。
+
+#### 先看左肩 yaw 和结论
+
+终端会打印本次独立目录 `~/jlj-tests/no_enable_日期_时间_随机串/`。以实际输出为准，勿用上一轮结果。先看 `summary.txt` 中的「左肩 yaw 对照」和最终结论。数据留在本机，勿把抓包和现场日志提交到公开仓库。
+
+| 查看内容 | 怎样判断 |
+|---|---|
+| `imu_result.csv` | 前倾和右倾都应显示「方向一致」。脚本按 22000 手柄版的约定修正姿态 XY，保留陀螺仪原值。指定动作下，修正后角度、去程积分和比力估角应为正，回程积分应为负。静止、采样间断或动作串轴时不能确认。此检查不验证偏航和安装部位。 |
+| `motors.csv` | 每轴应有 10 次请求和 10 个失能回复，`no_reply`、`unexpected`、`ge10` 都为 0，逐帧匹配后显示 29/29。收到状态用应用往返计时，达到 10 ms 标记慢回，等满 250 ms 未收到单独记未回。 |
+| `left_shoulder_yaw.csv` | 左肩在 `vcan0`，电机 ID `0x03`，反馈 ID `0x13`（CSV 中是十进制 3 和 19）。逐轮看 `response_ms`、`wire_ms` 和 `link`。未发到该轴就没有这一文件。右肩同 ID 在 `vcan1`，不能替代左肩。 |
+| `matched.csv`、`linkx.pcap` | 应用慢而网卡往返快，先查主机调度和隧道。网卡有请求但没有对应回复，先查 LinkX 对应通道、过滤规则、总线与电机配置。网卡收到而应用没收到，先查主机接收路径。抓包不完整时不下结论。 |
+
+**左肩判断顺序**。先对比同路的左肩 pitch、roll 和左肘，再看右肩 yaw。只有左肩 yaw 异常时优先核对该轴 ID、反馈 ID 和局部接线。同路多轴异常时优先查共用通道。两侧 yaw 都异常时核对两路 `0x03/0x13` 映射和过滤。断电后再检查接线。仅凭无回复无法认定哪台电机损坏。
+
+**本节到此结束。** 只有两轴方向一致、29 轴十轮完整、抓包无异常时脚本才返回 0。任何跳过、异常、中断都不能当作通过。静态查询往返时间和 500 Hz 控制中反馈距离上次更新的时间含义不同。即使本次通过，也不能排除带载时的 10 ms 超时，不能据此直接使能或切换策略。
+
+### 1.2 完整部署环境依赖（仅做无使能检测可跳过）
 
 ```bash
 source /opt/ros/humble/setup.bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake curl iproute2 iputils-ping kmod procps \
+sudo apt-get install -y build-essential cmake curl iproute2 iputils-ping kmod procps psmisc tcpdump \
   python3-colcon-common-extensions python3-evdev python3-yaml python3-rosdep \
   libboost-dev libeigen3-dev libyaml-cpp-dev ros-humble-hardware-interface \
   ros-humble-ros2bag ros-humble-rosbag2-transport ros-humble-rosbag2-storage-default-plugins \
@@ -98,6 +164,8 @@ source /opt/ros/humble/setup.bash
 /usr/bin/python3 tools/test_extract_handoff.py
 bash tools/build_stick.sh
 bash src/jljwholebody_bringup/scripts/build_cannelloni.sh
+bash tools/check22000.sh --self-test
+bash tools/check22000.sh --check-build
 bash tools/one_policy.sh --check loco
 bash tools/one_policy.sh --check stick22000
 (cd offline/stick22000_fixed && python3 report_handoff.py && python3 report_stand30.py && python3 report_stand30.py --long-pause && python3 report_extra.py)
@@ -395,7 +463,7 @@ source /opt/ros/humble/setup.bash
 
 - `Wrong overlay` 时换新终端，退出 Conda 并重建本仓库。不能复用旧的 build/install。
 - `motor startup blocked` 时核对重复发布者、手柄回中、时间戳、IMU 方向及输入频率。运行期间注意 `/deploy/errors` 和 `~/.jljwholebody/deploy_errors.log`。
-- `Stick feedback older than 10 ms` 表示反馈已超过补偿验证范围。检查总线、线程调度、控制机负载和丢帧。不要放宽阈值继续试走。
+- `Stick feedback older than 10 ms` 表示反馈已超过补偿验证范围。按现场规程中止，保留本轮记录，在已确认失能后另做[静态通信检查](#bench22000)。检查总线、线程调度、控制机负载和丢帧。不要放宽阈值继续试走。
 - 回退时先确认断电和控制进程退出。保留故障日志、版本号和现场数据，再换回已验证的整套工作区。不要混用两版模型、配置和驱动。
 
 ### 7.1 启动中止诊断

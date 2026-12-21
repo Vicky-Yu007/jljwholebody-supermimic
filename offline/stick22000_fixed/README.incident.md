@@ -41,7 +41,7 @@
 
 ## 离线复现
 
-从独立分支 `review/stick-22000-imu-handoff` 的仓库根目录执行。先按[环境说明](README.md)准备私有仿真模型、Eigen、ONNX Runtime C++ 和仿真 Python，并完成权重校验。以下变量均需使用绝对路径。`WINDOWS` 包含前两次切换的 `switch_01`、`switch_02` 和 `all_events.csv`。`INDEPENDENT` 是另一个包含 `switch_01` 的提取目录。每个窗口需要 `imu.csv`、`joints.csv`、`joy.csv` 和 `events.csv`。原录包、提取窗口与私有模型不随代码发布。无私有窗口时可单独运行标准仿真脚本。历史对照需要本地 Git 包含现场提交 `068d45a`。
+直接克隆默认分支，从仓库根目录执行。先按[环境说明](README.md)准备私有仿真模型、Eigen、ONNX Runtime C++ 和仿真 Python，并完成权重校验。以下变量均需使用绝对路径。`WINDOWS` 包含前两次切换的 `switch_01`、`switch_02` 和 `all_events.csv`。`INDEPENDENT` 是另一个包含 `switch_01` 的提取目录。每个窗口需要 `imu.csv`、`joints.csv`、`joy.csv` 和 `events.csv`。原录包、提取窗口与私有模型不随代码发布。无私有窗口时可单独运行标准仿真脚本。历史对照需要本地 Git 包含现场提交 `068d45a`。
 
 ```bash
 set -eo pipefail
