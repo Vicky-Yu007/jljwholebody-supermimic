@@ -448,6 +448,66 @@ class Bench(unittest.TestCase):
         self.assertIn("现在缓慢右倾", self.buf.getvalue())
         self.assertIn("缓慢回中", self.buf.getvalue())
 
+    def test_watchdog_snapshot_and_decode(self):
+        from feedback_log import describe
+        prefix = "Stick feedback older than 10 ms, oldest=left_shoulder_yaw, bus=vcan0, "
+        line = prefix + ("age_ms=12.1, at_snapshot_ms=11.9, after_snapshot_ms=0.2, "
+                         "rx_id=0x13, rx_peers_decoded_since_last=27, rx_rejected_since_last=2")
+        result = describe(line)
+        for word in (e.LEFT, "vcan0", "0x13", "取样时已超时", "27 帧", "2 帧被拒"):
+            self.assertIn(word, result)
+        line = prefix + ("age_ms=10.02, at_snapshot_ms=9.99, after_snapshot_ms=0.03, "
+                         "rx_peers_decoded_since_last=0, rx_rejected_since_last=0")
+        self.assertIn("取样后才越过阈值", describe(line))
+        self.assertIn("未解码到其他轴", describe(line))
+        self.assertNotIn("帧被拒", describe(line))
+
+    def test_watchdog_incomplete(self):
+        from feedback_log import describe, MARKER
+        self.assertIsNone(describe("stick_feedback_ms=1.5"))
+        self.assertIn("缺少轴名", describe(MARKER))
+        for age in ("nan", "inf", "15", "-1"):
+            msg = MARKER + (f", oldest=right_elbow, age_ms={age}, "
+                            "at_snapshot_ms=11, after_snapshot_ms=0.1")
+            self.assertIn("无法确定", describe(msg))
+        self.assertIn("常规状态保护", describe("fixed safety: stale feedback for xyz age=0.045s"))
+
+    def test_measured_control_interval(self):
+        from feedback_log import describe, MARKER
+        fields = (", oldest=left_shoulder_yaw, age_ms=13.5, at_snapshot_ms=12.5, "
+                  "after_snapshot_ms=1, poll_gap_ms=2, max_poll_gap_8_ms=13, poll_snapshot_ms=.2")
+        result = describe(MARKER + fields)
+        self.assertIn("13.000 ms", result)
+        self.assertIn("主机控制循环长间隔", result)
+        self.assertIn("计时不完整", describe(MARKER + fields.replace("ms=13,", "ms=1,")))
+        self.assertNotIn("长间隔", describe(MARKER + fields.replace("ms=13,", "ms=2,")))
+        self.assertIn("13.000 ms", describe("fixed safety: stale feedback for y age=0.1s" + fields))
+
+    def test_read_only_log_mode(self):
+        log = self.tmp / "22000_sample/live.log"
+        log.parent.mkdir()
+        with patch.object(b, "lab") as lab, patch.object(b, "BASE", self.tmp), \
+                patch.object(b.sys, "argv", ["bench.py", "--analyze-log", "latest"]):
+            with self.assertRaises(ValueError):
+                b.main()
+            log.write_text("ok\n")
+            self.assertEqual(b.main(), 0)
+            log.write_text("error: Stick feedback older than 10 ms\n")
+            self.assertEqual(b.main(), 2)
+            self.assertIn("缺少轴名", self.buf.getvalue())
+            self.assertEqual(b.analyze(str(log), self.tmp), 2)
+            lab.assert_not_called()
+
+    def test_delay_breakdown_in_report(self):
+        rows, wire = dataset(self.motors)
+        idx = next(i for i, r in enumerate(rows) if r["motor"] == e.LEFT)
+        rows[idx]["response_ms"] = 10.5
+        synthetic_pcap(self.tmp / "linkx.pcap", wire)
+        report = []
+        self.assertFalse(b.can_report(self.tmp, rows, report.append))
+        self.assertTrue(any(e.LEFT in s and "主机收包后 8.4" in s for s in report))
+        self.assertTrue(any("主机接收侧" in s for s in report))
+
     def test_attended_only(self):
         with patch.object(b.sys.stdin, "isatty", return_value=False):
             with self.assertRaises(ValueError):

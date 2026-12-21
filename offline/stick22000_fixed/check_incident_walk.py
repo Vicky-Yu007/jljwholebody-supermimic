@@ -12,14 +12,15 @@ import sys
 import numpy as np
 
 from check_recording import phases
-from incident_replay import initial, recorded_pose
+from incident_replay import configure_ankle_encoding, initial, recorded_pose
 from handoff_trial import ids, trial
 from stand30 import Commands
 from handoff import cfg
 
 
 def simulate(job):
-    index, window, ms = job
+    index, window, ms, encoded = job
+    configure_ankle_encoding(encoded)
     obs, imu = recorded_pose(window)
     data = initial(obs, imu, 'dm_l1', np.ones(29))
     w,x,y,z = data.qpos[3:7]
@@ -53,11 +54,13 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('windows',type=Path)
     parser.add_argument('independent',type=Path)
+    parser.add_argument('--encoded-velocity', action='store_true',
+                        help='Model the 12-bit ±10 rad/s ankle motor feedback')
     args=parser.parse_args()
     folders=[args.windows/'switch_01',args.windows/'switch_02',args.independent/'switch_01']
     if any(phases(p,True)!={'consistent':21} for p in folders):
         raise SystemExit('Incomplete IMU check')
-    jobs=[(i,p,ms) for i,p in enumerate(folders,1) for ms in (0,4,10)]
+    jobs=[(i,p,ms,args.encoded_velocity) for i,p in enumerate(folders,1) for ms in (0,4,10)]
     with mp.get_context('fork').Pool(2) as pool:
         rows=list(pool.imap(simulate,jobs))
     writer=csv.DictWriter(sys.stdout,fieldnames=list(dict.fromkeys(k for row in rows for k in row)))

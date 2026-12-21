@@ -101,7 +101,7 @@ ros2 launch jljwholebody_bringup bringup.launch.py \
 
 ## SuperMimic 手柄映射
 
-[专用启动器](../../tools/stick_22000.sh)在现场模式下启动输入节点。[完整操作与异常处理](../../README.md#gamepad)以仓库首页为准。按键分组操作，每组按完全部松开。下表对应[专用配置](../jljwholebody_deploy/config/deploy.stick_22000.yaml)中的 `deployment.joystick`。
+[单策略启动器](../../tools/one_policy.sh)在现场模式下启动输入节点。[完整操作与异常处理](../../README.md#gamepad)以仓库首页为准。按键分组操作，每组按完全部松开。下表对应[专用配置](../jljwholebody_deploy/config/deploy.stick_22000.yaml)中的 `deployment.joystick`。
 
 | 操作 | 22000 步手柄版行为 |
 |---|---|
@@ -109,7 +109,7 @@ ros2 launch jljwholebody_bringup bringup.launch.py \
 | 左杆回中，RB + X | 从 `fixed` 进入 SuperMimic，模式名为 `danc`。继续回中等待 `stick_phase=ready` |
 | 左杆前推并保持 | `axes[1]` 为负，`joy_cmd` 第一项达到 0.35 时起步。只支持直行 |
 | 松杆回中 | 前进量低于 0.15 请求收步。正常收步后等 `ready_stopped` 再推。起步准备时提前取消则等 `ready` |
-| A + RB | 旧 loco，手柄版不要使用 |
+| A + RB | 仅在选择 loco 的轮次有效 |
 | A + LB | 进入低增益 `passive`，支撑减弱，电机可能仍有输出。不能替代硬件急停 |
 
 下方的轴表描述手柄原始消息。此版没有转向、后退、横移或连续调速功能。

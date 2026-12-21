@@ -27,7 +27,7 @@ inline double stick_support_weight(double elapsed) {
 // compensation for the residual beyond the capped position offset. No
 // additive torque, no change to eligibility, limits or the feedback timeout.
 struct StickAnkleTransfer {
-  double held=0., fraction=0.;
+  double held=0., fraction=0., fade_start=0.;
   static StickAnkleTransfer capture(double effort, double velocity, double kp,
                                      double kd, double limit) {
     const double offset=stick_support_offset(effort,velocity,kp,kd,limit);
@@ -42,13 +42,33 @@ struct StickAnkleTransfer {
     const double moderate=.75*load*load*(3.-2.*load);
     return {held, std::max(moderate, f*f*(3.-2.*f))};
   }
+  // Roll unloads faster than pitch. Keep at least 35% of live PD throughout.
+  // At a 40 Nm limit, loads <= 5 Nm are untouched. The blend reaches its
+  // maximum at 10 Nm and the remembered contribution uses at most 14 Nm.
+  static StickAnkleTransfer capture_roll(double effort, double velocity, double kp,
+                                         double kd, double limit) {
+    const double offset=stick_support_offset(effort,velocity,kp,kd,limit);
+    const double predicted=kp*offset-kd*velocity;
+    if (predicted*effort<=0.) return {};
+    const double a=std::clamp((std::abs(effort)/limit-.125)/.125,0.,1.);
+    return {std::clamp(effort,-.35*limit,.35*limit), .65*a*a*(3.-2.*a), .010};
+  }
   double apply(double pd, double elapsed) const {
     if (!std::isfinite(pd) || !std::isfinite(elapsed) || elapsed<0.)
       throw std::runtime_error("Invalid ankle handoff");
     if (elapsed>=.060 || fraction==0.) return pd;
-    const double u=elapsed/.060;
+    const double u=std::max(0.,elapsed-fade_start)/(.060-fade_start);
     const double w=(1.-u*u*(3.-2.*u))*fraction;
     return (1.-w)*pd+w*held;
+  }
+};
+
+// Both axes are logical joint torques, before the parallel motor mapping.
+struct StickAnklePair {
+  StickAnkleTransfer pitch, roll;
+  void apply(double &pitch_nm, double &roll_nm, double elapsed) const {
+    pitch_nm=pitch.apply(pitch_nm,elapsed);
+    roll_nm=roll.apply(roll_nm,elapsed);
   }
 };
 

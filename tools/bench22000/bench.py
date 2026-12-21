@@ -39,6 +39,7 @@ from evaluate import (
     wire_packets,
 )
 from packets import require
+from feedback_log import analyze
 
 ROOT = HERE.parents[1]
 BASE = Path.home() / "jlj-tests"
@@ -597,6 +598,21 @@ def can_report(out, rows, write):
                 f"左肩 yaw 最慢有效回复在第 {worst['round']} 轮，应用往返 {worst['response_ms']} ms，"
                 f"同期网卡往返 {worst['wire_ms']} ms。"
             )
+    slowest = {}
+    for r in rows:
+        if r["status"] != "disabled" or float(r["response_ms"]) < 10:
+            continue
+        if r.get("wire_ms", "") == "" or r.get("host_after_ms", "") == "":
+            continue
+        name = r["motor"]
+        if name not in slowest or float(r["response_ms"]) > float(slowest[name]["response_ms"]):
+            slowest[name] = r
+    for name, r in slowest.items():
+        write(
+            f"{name} 最慢第 {r['round']} 轮，应用往返 {r['response_ms']} ms，"
+            f"主机发送前 {r['host_before_ms']} / 网卡往返 {r['wire_ms']} / "
+            f"主机收包后 {r['host_after_ms']} ms。{r['link']}"
+        )
     count = sum(r["result"] == "完整" for r in summary)
     write(f"十轮全部收到失能状态、往返均低于 10 ms 且逐帧配对的电机 {count}/29。")
     return count == 29 and not issues
@@ -735,8 +751,10 @@ def main():
         check_build()
         print("PASS 本工作区 DM-L1、Cannelloni、22000 配置和依赖检查，未打开设备")
         return 0
+    if len(sys.argv) == 3 and sys.argv[1] == "--analyze-log":
+        return analyze(sys.argv[2], BASE)
     if len(sys.argv) != 1:
-        print("用法  bash tools/check22000.sh [--self-test | --check-build]")
+        print("用法  bash tools/check22000.sh [--self-test | --check-build | --analyze-log 文件或latest]")
         return 2
 
     def stop(*args):

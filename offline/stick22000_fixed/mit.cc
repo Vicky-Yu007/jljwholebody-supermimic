@@ -23,15 +23,25 @@ extern "C" int setup(){
 // as the deployment node. Keep the uncorrected state for policy feedback.
 static thread_local jljwholebody_deploy::StickFeedback observer;
 using Transfer = jljwholebody_deploy::StickAnkleTransfer;
-static thread_local std::array<Transfer,2> transfer{};
+static thread_local std::array<jljwholebody_deploy::StickAnklePair,2> transfer{};
 static thread_local unsigned long cycles=0;
-extern "C" void reset_observer() { observer.reset(); transfer={}; cycles=0; }
+// Offline only. Measure the motor-side rate before optional 12-bit encoding.
+static thread_local bool encode_ankle_velocity=false;
+static thread_local double motor_speed_peak=0.;
+static thread_local unsigned speed_over_range=0;
+extern "C" void set_ankle_velocity_encoding(int enabled) { encode_ankle_velocity=enabled!=0; }
+extern "C" double ankle_motor_speed_peak() { return motor_speed_peak; }
+extern "C" unsigned ankle_speed_over_range() { return speed_over_range; }
+extern "C" void reset_observer() {
+ observer.reset(); transfer={}; cycles=0; motor_speed_peak=0.; speed_over_range=0;
+}
 extern "C" int capture_fixed(const double* load, const double* v, const double* kp,
                               const double* kd, const double* cap) {
  try {
    for (int i=0;i<2;++i) {
      const int j=4+6*i;
-     transfer[i]=Transfer::capture(load[j],v[j],kp[j],kd[j],cap[j]);
+     transfer[i].pitch=Transfer::capture(load[j],v[j],kp[j],kd[j],cap[j]);
+     transfer[i].roll=Transfer::capture_roll(load[j+1],v[j+1],kp[j+1],kd[j+1],cap[j+1]);
    }
  } catch (...) { transfer={}; return 1; }
  return 0;
@@ -52,6 +62,11 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  if(!a.inverse(pt,rt,x,y,err))return 10+i;
  if(!a.inverse(p,r,x,y,err))return 20+i;
  if(!a.joint_to_motor_velocities(p,r,x,y,v[j],v[l],u,w,err))return 30+i;
+ if(i<2) {
+   motor_speed_peak=std::max({motor_speed_peak,std::abs(u),std::abs(w)});
+   speed_over_range+=unsigned(std::abs(u)>10.)+unsigned(std::abs(w)>10.);
+   if(encode_ankle_velocity) {u=quant(u,10.f); w=quant(w,10.f);}
+ }
  if(!a.forward(x,y,px,rx,err,stats[7+j],stats[7+l]))return 40+i;
  if(!a.motor_to_joint_dynamics(px,rx,x,y,u,w,0,0,z,h,b,c,err))return 50+i;
  measured_q[j]=stats[7+j]=px; measured_q[l]=stats[7+l]=rx;
@@ -71,7 +86,7 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  auto &[x,y,u,w,pt,rt]=pair[i];
  double p=q[j],r=q[l],px=stats[7+j],rx=stats[7+l],b,c,z,h;
  double tp=effort(j,pt),tr=effort(l,rt);
- if(i<2)tp=transfer[i].apply(tp,cycles*.002);
+ if(i<2)transfer[i].apply(tp,tr,cycles*.002);
  if(i==2)jljwholebody_deploy::stick_waist_effort(tp,tr);
  commanded[j]=tp;commanded[l]=tr;
  if(!a.joint_to_motor_efforts(px,rx,x,y,tp,tr,b,c,err))return 60+i;

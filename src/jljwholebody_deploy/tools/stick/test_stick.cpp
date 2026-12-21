@@ -84,6 +84,22 @@ static void check_takeover() {
     assert(std::abs(regular.apply(-sign*4.,.020)-sign*(12.*5./9.-4.*4./9.))<1.e-9);
     assert(regular.apply(-sign*4.,.060)==-sign*4.);
     auto extreme=StickAnkleTransfer::capture(sign*100.,0.,120.,2.5,40.);
+    const auto roll=StickAnkleTransfer::capture_roll(sign*12.,0.,120.,1.25,40.);
+    const auto quiet=StickAnkleTransfer::capture_roll(sign*5.,0.,120.,1.25,40.);
+    const auto partial=StickAnkleTransfer::capture_roll(sign*7.5,0.,120.,1.25,40.);
+    const auto capped=StickAnkleTransfer::capture_roll(sign*40.,0.,120.,1.25,40.);
+    const auto opposite=StickAnkleTransfer::capture_roll(sign*12.,sign*20.,120.,1.25,40.);
+    assert(quiet.fraction==0. && opposite.fraction==0.);
+    assert(std::abs(partial.fraction-.325)<1e-12 && capped.held==sign*14.);
+    assert(std::abs(roll.apply(0.,.010)-sign*7.8)<1e-10);
+    assert(std::abs(roll.apply(0.,.035)-sign*3.9)<1e-10);
+    assert(roll.apply(-sign*9.,.060)==-sign*9.);
+    jljwholebody_deploy::StickAnklePair pair{regular,roll};
+    double p=0.,r=0.;
+    pair.apply(p,r,0.);
+    assert(std::abs(p-sign*9.)<1e-10 && std::abs(r-sign*7.8)<1e-10);
+    pair={}; pair.apply(p,r,0.);
+    assert(std::abs(p-sign*9.)<1e-10 && std::abs(r-sign*7.8)<1e-10);
     for (int i=0;i<=100;++i) {
       const double t=i*.001;
       assert(light.apply(2.,t)==2.);
@@ -95,6 +111,11 @@ static void check_takeover() {
       assert(sign*out>=16.8 && sign*out<=30.);
       if (i) assert(sign*out<=sign*extreme.apply(sign*16.8,(i-1)*.001));
       for (const double pd : {-40.,-20.,0.,20.,40.}) {
+        assert(quiet.apply(pd,t)==pd);
+        const double blended=capped.apply(pd,t);
+        assert(std::abs(blended-pd)<=.65*std::abs(sign*14.-pd)+1.e-10);
+        if (i) assert(std::abs(blended-pd)<=
+                      std::abs(capped.apply(pd,(i-1)*.001)-pd)+1.e-10);
         const double a=transfer.apply(pd,t);
         assert(a>=std::min(pd,sign*26.)-1.e-10 && a<=std::max(pd,sign*26.)+1.e-10);
       }
@@ -105,6 +126,10 @@ static void check_takeover() {
     assert(stick_support_weight(i*.002)<=stick_support_weight((i-1)*.002));
   bool bad=false;
   try { (void)stick_support_offset(NAN,0.,120.,2.5,40.); }
+  catch (const std::runtime_error &) { bad=true; }
+  assert(bad);
+  bad=false;
+  try { (void)StickAnkleTransfer::capture_roll(NAN,0.,120.,1.25,40.); }
   catch (const std::runtime_error &) { bad=true; }
   assert(bad);
 }

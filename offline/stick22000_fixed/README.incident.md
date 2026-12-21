@@ -24,7 +24,28 @@
 
 用[原行走配置](https://github.com/jijiji999/jljwholebody-supermimic/blob/e984db42ea762a1a9ac0bade5a21ede06b9fca24/src/jljwholebody_deploy/config/deploy.yaml)和本版策略分别做首帧敏感度测试。固定关节、陀螺仪和中位命令，只改变重力水平分量的符号。三次初态中，原行走策略的腿腰目标最大差值分别为 0.47°、0.41°、1.08°，本版模型为 3.74°、1.81°、10.44°。这是过渡混合前的目标差值，不能当作关节实际摆动角度，也无法由此确定其他实机试验成功的原因。
 
-## 本候选的离线结果
+### 双踝侧倾接管的专项复验
+
+仅在从 fixed 进入 22000 步手柄策略并启用原有补偿时，左右踝分别记录切换前的逻辑侧倾力矩。在 ±40 N·m 的配置下，绝对值不超过 5 N·m 时沿用原 PD 输出，5 至 10 N·m 间平滑增加记录值的权重，上限为 65%。记录值限于 ±14 N·m，初始预测与实测方向不一致时不混合。前 10 ms 保持该权重，随后平滑减至 0，在 60 ms 恢复完全由 PD 控制。每个周期都使用实时反馈，保留原反馈超时与电机输出限幅。
+
+下方的 `check_ankle_handoff.py` 检查三组录包初态和 0、2、4、6、8、10 ms 反馈延迟。每组输出 2 秒的双踝四轴轨迹和一份汇总表。力矩取自并联机构换算及电机量化后的仿真关节输出，不能直接解释为足底支撑力。
+
+本组录包的离线回归判据要求前 20 ms 每 2 ms 力矩变化小于 4 N·m，22 至 160 ms 小于 5 N·m，且初始负载绝对值至少为 10 N·m 的轴在前 20 ms 内不反向或过零。还要检查初始力矩跳变、倾角、位移和触顶记录。以上数值只用于这批录包的回归测试，不会改变真机保护阈值。需同时复核汇总表中的侧倾角度与角速度，避免单纯平滑力矩导致踝关节行程过大。
+
+| 3 次现场初态 × 6 档电机延迟 | 原版 `93ca4e1` | 本版 | 本版含电机速度量化 |
+|---|---:|---:|---:|
+| 双踝四轴通过 | 12/18 | 18/18 | 18/18 |
+| 侧倾前 20 ms 最大单周期力矩变化 | 10.68 N·m | 3.74 N·m | 2.49 N·m |
+| 带载侧倾过零或反向 | 7/12 | 0/12 | 0/12 |
+| 前 160 ms 踝侧倾角绝对值峰值 | 4.72° | 6.97° | 7.43° |
+| 前 2 s 机身倾角峰值 | 4.28° | 4.25° | 4.20° |
+| 前 2 s 位移峰值 | 6.22 cm | 6.23 cm | 6.18 cm |
+
+踝侧倾行程增加。两组新仿真均未达到模型的 ±0.2 rad（约 11.46°）边界，160 ms 后侧倾角绝对值不超过 2.27°。将整个接管压缩至 0.05 s 时，18 组均未通过力矩衔接判据，故保留 1 s。未通过该判据不等于摔倒。
+
+**速度反馈的局限。** 由录包瞬间重建姿态时没有真实足底预载。18 组中有 11 组的仿真电机转速曾超过 ±10 rad/s 反馈编码范围。`--encoded-velocity` 按该范围裁剪并做 12 位量化，只作用于仿真反馈。此时 18 组接管和 9 组 62 秒两次起停均通过，不能据此确认真机电机速度或固件量程。另从 fixed 连续站立 5 秒后接管的 44 组均未超出该范围，切换时再施加扰动的 44 组中新旧版本各有 2 组超出。现场仍须核对实际固件量程和速度记录，不要通过增大量程或放宽保护来消除告警。
+
+## 增加侧倾补偿前的离线结果
 
 | 检查 | 结果 | 说明 |
 |---|---:|---|
@@ -70,7 +91,10 @@ git archive 068d45adfdcfe6d5b99c1628c2fe0af1429ed4c3 offline/stick22000_fixed sr
     "$PYTHON" -B "$sim/check_recording.py" "$data" --require-consistent
   done
   "$PYTHON" -B "$sim/check_imu_handoff.py" "$WINDOWS" "$INDEPENDENT" "$work/physics3"
+  "$PYTHON" -B "$sim/check_ankle_handoff.py" "$WINDOWS" "$INDEPENDENT" "$work/ankles"
   "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" > "$work/walk.csv"
+  "$PYTHON" -B "$sim/check_ankle_handoff.py" "$WINDOWS" "$INDEPENDENT" "$work/ankles_encoded" --encoded-velocity
+  "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" --encoded-velocity > "$work/walk_encoded.csv"
   "$PYTHON" -B "$sim/replay_observations.py" "$WINDOWS" "$work/recalculated.csv"
   "$PYTHON" -B "$sim/incident_replay.py" "$WINDOWS" "$work/controls" --baseline-mit "$work/oldbuild/mit.so"
 )

@@ -6,16 +6,9 @@
 
 ## 唯一部署入口
 
-按首页依次完成[构建和预检](../../README.md#install)、[输入检查](../../README.md#inputs)、[现场检查](../../README.md#live)和[手柄操作](../../README.md#gamepad)。使用 [stick_22000.sh](../../tools/stick_22000.sh) 启动。不要绕过启动器直接调用默认 launch，也不要修改 shadow 或使能开关。
+按首页依次完成[构建和预检](../../README.md#install)、[输入检查](../../README.md#inputs)、[现场检查](../../README.md#live)和[手柄操作](../../README.md#gamepad)。使用 [one_policy.sh](../../tools/one_policy.sh) 启动。不要绕过启动器直接调用默认 launch，也不要修改 shadow 或使能开关。
 
-已经构建过的同一版本，可在仓库根目录重新执行以下两项检查。两项均不打开机器人硬件。
-
-```bash
-bash tools/stick_22000.sh --check
-bash tools/stick_22000.sh --launch-check
-```
-
-第一项末尾应见 `PASS stick 22000 offline preflight`，第二项应显示 `2300 frames at 50 Hz`、`shadow=true` 和 `hardware was not opened`。这是离线加载检查。物理仿真范围和复现条件见[接管与起停验收](../../offline/stick22000_fixed/README.md)。
+在已构建的仓库根目录执行 `bash tools/one_policy.sh --check stick22000`，核对 `PASS stick 22000 offline preflight` 和 `hardware was not opened`。见[接管仿真](../../offline/stick22000_fixed/README.incident.md)。
 
 ## 加载的文件
 
@@ -34,7 +27,7 @@ bash tools/stick_22000.sh --launch-check
 
 只有在[现场检查](../../README.md#live)全部完成后，才按首页流程尝试接管。先用 A + LT 进入 `fixed`，松开按键，等满 5 秒并确认站稳。左杆回中，再按 RB + X 并松开。确认 `mode=danc` 和 `danc_shadow=false`，继续回中等到 `stick_phase=ready`。首次接管只观察站立。
 
-之后的行走试验中，左杆前推并保持，松杆后等待 `ready_stopped` 再推。停住后仍由手柄策略维持姿态。起步准备阶段提前松杆可能返回 `standing`，此时等 `ready`。A + RB 会进入旧 loco，不能用来启动手柄策略。松杆收步和 A + LB 都不能替代硬件急停。
+之后的行走试验中，左杆前推并保持，松杆后等待 `ready_stopped` 再推。停住后仍由手柄策略维持姿态。起步准备阶段提前松杆可能返回 `standing`，此时等 `ready`。本轮 A + RB 被过滤。松杆收步和 A + LB 都不能替代硬件急停。
 
 在另一个已加载 ROS 和当前工作区环境的终端运行下列命令，保留 `--full-length` 才能看到完整的阶段字段。
 

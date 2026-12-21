@@ -66,6 +66,37 @@ using jljwholebody_deploy::OnnxPolicyRuntime;
 using jljwholebody_deploy::SuperMimicPolicy;
 using SteadyClock = std::chrono::steady_clock;
 
+// Track existing timestamps only. Format diagnostics after entering passive.
+struct ControlPollHistory {
+  using Time = SteadyClock::time_point;
+  Time previous{};
+  std::array<SteadyClock::duration, 8> gaps{};
+  SteadyClock::duration last_gap{}, poll_snapshot{};
+  std::size_t next{0};
+  bool started{false};
+
+  void observe(Time start, Time snapshot) noexcept {
+    if (started) {
+      last_gap = start - previous;
+      gaps[next] = last_gap;
+      next = (next + 1) % gaps.size();
+    }
+    previous = start;
+    started = true;
+    poll_snapshot = snapshot - start;
+  }
+
+  std::string detail() const {
+    if (!started) return {};
+    const auto ms = [](SteadyClock::duration dt) {
+      return std::to_string(std::chrono::duration<double, std::milli>(dt).count());
+    };
+    return ", poll_gap_ms=" + ms(last_gap) +
+           ", max_poll_gap_8_ms=" + ms(*std::max_element(gaps.begin(), gaps.end())) +
+           ", poll_snapshot_ms=" + ms(poll_snapshot);
+  }
+};
+
 constexpr char kNodeName[] = "jljwholebody_deploy";
 constexpr char kParallelControlMode[] = "fixed_motor_position_pd_loco_logical_torque";
 constexpr double kDegreesToRadians = M_PI / 180.0;
@@ -2524,6 +2555,23 @@ private:
       "older than 10 ms, oldest=" + states.front().name + ", age_ms=");
     refresh();
     const auto synthetic_snapshot=states.front().stamp;
+    ControlPollHistory history;
+    require(history.detail().empty(), "no polling history before first cycle");
+    auto tick=synthetic_snapshot;
+    history.observe(tick, tick);
+    tick+=std::chrono::milliseconds(13);
+    history.observe(tick, tick);
+    for (int i=0; i<7; ++i) {
+      tick+=std::chrono::milliseconds(2);
+      history.observe(tick, tick+std::chrono::microseconds(250));
+    }
+    require(history.detail()==
+      ", poll_gap_ms=2.000000, max_poll_gap_8_ms=13.000000, poll_snapshot_ms=0.250000",
+      "recent polling intervals and poll duration");
+    tick+=std::chrono::milliseconds(2);
+    history.observe(tick, tick);
+    require(history.detail().find("max_poll_gap_8_ms=2.000000")!=std::string::npos,
+      "expire old polling intervals");
     states.back().stamp-=std::chrono::milliseconds(12);
     rejects([&](){build_commands_for_mode(Mode::kDanc, states, nullptr, synthetic_snapshot);},
       ", at_snapshot_ms=12.000000, after_snapshot_ms=");
@@ -3440,6 +3488,7 @@ private:
     const auto period = to_steady_duration(1.0 / config_.loop.control_rate_hz);
     auto next_tick = SteadyClock::now() + period;
 
+    ControlPollHistory poll_history;
     bool last_passive_combo = false;
     bool last_fixed_combo = false;
     bool last_loco_combo = false;
@@ -3454,6 +3503,7 @@ private:
         (void)motor_manager_->poll_once(std::chrono::milliseconds(0));
         const auto states = motor_manager_->snapshot_states();
         const auto snapshot_time = SteadyClock::now();
+        if (stick_) poll_history.observe(loop_start, snapshot_time);
         fresh_feedback_count = count_fresh_feedback(states, loop_start);
         warn_if_feedback_freshness_collapsed(states, loop_start, fresh_feedback_count);
         if (!states.empty()) {
@@ -3565,7 +3615,8 @@ private:
           }
         }
       } catch (const std::exception & ex) {
-        report_fault(std::string("control loop exception: ") + ex.what(), true);
+        report_fault(std::string("control loop exception: ") + ex.what(), true,
+          stick_ ? &poll_history : nullptr);
       }
 
       const auto after_work = SteadyClock::now();
@@ -4410,7 +4461,7 @@ private:
     std::vector<double> fixed_transition_start_positions;
     std::vector<double> policy_transition_start_positions;
     std::array<double,29> support_offset{};
-    std::array<jljwholebody_deploy::StickAnkleTransfer,2> ankle_transfer{};
+    std::array<jljwholebody_deploy::StickAnklePair,2> ankle_transfer{};
     double ankle_elapsed=0.;
     SteadyClock::time_point fixed_transition_start_time {};
     double fixed_transition_duration_s {0.0};
@@ -4725,8 +4776,11 @@ private:
           roll_kd * logical_state.velocities[binding.roll_joint_index];
         if (danc_driving && stick_ && compensate_) {
           for (std::size_t side=0; side<2; ++side) {
-            if (binding.pitch_joint_index==feedback_index_[4+6*side])
-              pitch_effort=ankle_transfer[side].apply(pitch_effort,ankle_elapsed);
+            if (binding.pitch_joint_index==feedback_index_[4+6*side]) {
+              if (binding.roll_joint_index!=feedback_index_[5+6*side])
+                throw std::runtime_error("Stick ankle pitch/roll mapping mismatch");
+              ankle_transfer[side].apply(pitch_effort,roll_effort,ankle_elapsed);
+            }
           }
         }
         if (danc_driving && compensate_ && binding.pitch_joint_index==feedback_index_[14] &&
@@ -6007,7 +6061,11 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
               joint_state.efforts[j], joint_state.velocities[j], joint.kp,
               i>=12 ? 5.0 : joint.kd, joint.effort_limit);
             if (i==4 || i==10) {
-              danc_ankle_transfer_[i==4 ? 0 : 1]=jljwholebody_deploy::StickAnkleTransfer::capture(
+              danc_ankle_transfer_[i==4 ? 0 : 1].pitch=jljwholebody_deploy::StickAnkleTransfer::capture(
+                joint_state.efforts[j], joint_state.velocities[j], joint.kp, joint.kd,
+                joint.effort_limit);
+            } else if (i==5 || i==11) {
+              danc_ankle_transfer_[i==5 ? 0 : 1].roll=jljwholebody_deploy::StickAnkleTransfer::capture_roll(
                 joint_state.efforts[j], joint_state.velocities[j], joint.kp, joint.kd,
                 joint.effort_limit);
             }
@@ -6054,12 +6112,17 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
     }
   }
 
-  void report_fault(const std::string & message, const bool throttle_repeated)
+  void report_fault(const std::string & reason, const bool throttle_repeated,
+                    const ControlPollHistory * timing = nullptr)
   {
     // A repeated fault after re-entry must still disarm the controller.
     // Only throttle diagnostics, never the transition to passive.
     transition_to_mode(Mode::kPassive, "fault");
     const auto now = SteadyClock::now();
+    const bool feedback_fault = timing &&
+      (reason.find("Stick feedback older than 10 ms") != std::string::npos ||
+       reason.find("safety: stale feedback for") != std::string::npos);
+    const auto message = feedback_fault ? reason + timing->detail() : reason;
     {
       std::lock_guard<std::mutex> lock(error_mutex_);
       if (throttle_repeated &&
@@ -6197,7 +6260,7 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   std::vector<double> danc_start_positions_;
   SteadyClock::time_point next_feedback_report_{};
   std::array<double,29> danc_support_offset_{};
-  std::array<jljwholebody_deploy::StickAnkleTransfer,2> danc_ankle_transfer_{};
+  std::array<jljwholebody_deploy::StickAnklePair,2> danc_ankle_transfer_{};
   SteadyClock::time_point danc_start_time_ {};
   SteadyClock::time_point danc_last_policy_time_ {};
   std::size_t danc_frame_ {0U};

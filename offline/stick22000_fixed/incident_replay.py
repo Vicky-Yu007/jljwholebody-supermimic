@@ -19,6 +19,21 @@ from handoff_trial import (Native, cap, ids, kd, kp, lib, lo, hi, offset, direct
 from check_recording import table, validate
 
 
+def configure_ankle_encoding(enabled):
+    """Configure only the current offline worker."""
+    from handoff_trial import motors
+    for side in ('right', 'left'):
+        for index in (1, 2):
+            bounds = motors[f'{side}_ankle_parallel_{index}']['limits']
+            if (bounds['velocity_min'], bounds['velocity_max']) != (-10., 10.):
+                raise ValueError('Ankle velocity encoding differs from the tested profile')
+    lib.set_ankle_velocity_encoding.argtypes = [ct.c_int]
+    lib.set_ankle_velocity_encoding.restype = None
+    lib.set_ankle_velocity_encoding(int(enabled))
+    lib.ankle_motor_speed_peak.restype = ct.c_double
+    lib.ankle_speed_over_range.restype = ct.c_uint
+
+
 def recorded_pose(path):
     rows = table(path / 'joints.csv')
     imu = table(path / 'imu.csv')
@@ -67,7 +82,7 @@ def initial(obs, imu0, signal, scale):
     return d
 
 
-def run(job):
+def run(job, *, ankle_trace=None):
     rec, obs, imu0, signal, scaled, ticks, variant, out = job
     scale = np.ones(29)
     if scaled:  # Approximate sensitivity test, not a firmware calibration.
@@ -151,6 +166,10 @@ def run(job):
             if err or not np.isfinite(tau).all():
                 err = err or 99
                 break
+            if ankle_trace is not None:
+                # Logical torques after the parallel transmission and MIT quantization.
+                axes = [4, 5, 10, 11]
+                ankle_trace.append([t, *tau[axes], *d.qpos[7:][axes], *d.qvel[6:][axes]])
             ankle=tau[[4,10]]
             if t<=.16:
                 max_step=max(max_step, np.max(np.abs(ankle-prev_ankle)))
@@ -165,7 +184,7 @@ def run(job):
         engine.close()
     if not trace:
         raise RuntimeError(f'no finite command, error {err}')
-    if not scaled and ticks == 0:
+    if ankle_trace is None and not scaled and ticks == 0:
         np.savetxt(out/f'{rec}_{signal}_{variant}.csv', trace, delimiter=',', comments='',
                    header='dt_s,tilt_deg,peak_drift_cm,pitch_deg,roll_deg,rk,lk,ra,la,delta_nm')
     return [rec, signal, scaled, ticks*2, variant, trace[0][-1], max(x[-1] for x in trace[:10]),
