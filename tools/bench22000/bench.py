@@ -49,7 +49,7 @@ PROFILE = CONFIG / "deploy.stick_22000.yaml"
 INSTALLED = ROOT / "install/jljwholebody_deploy/share/jljwholebody_deploy/config"
 IMU_GLOB = "usb-DM-Tech_DM-IMU-L1_*-if00"
 BUS = {f"vcan{i}": n for i, n in enumerate((9, 8, 6, 6))}
-MAP_SHA = "f563dabe947648f0e017cebb8ee5a1d7dc9e0855e7bb07188aa68d24ef7e3b32"
+MAP_SHA = "81ff6ba88a7a5a8533bda2a834a9c88d4140e999954154bb67abf4777d9abe15"
 IMU_SOURCE_SHA = "5979c349f49abf9e92598b759fedfe03bcc88bd15f30303d85b28be193b344c4"
 
 

@@ -1218,6 +1218,9 @@ public:
       return;
     }
     motor_manager_ = std::make_unique<MotorManager>(config_.motor_config_path);
+    if (handoff && live && stick_) {
+      motor_manager_->enable_feedback_diagnostics();
+    }
     motor_names_ = motor_manager_->motor_names();
     motor_configs_ = motor_manager_->motor_configs();
     if (motor_names_.empty()) {
@@ -2524,6 +2527,20 @@ private:
     states.back().stamp-=std::chrono::milliseconds(12);
     rejects([&](){build_commands_for_mode(Mode::kDanc, states, nullptr, synthetic_snapshot);},
       ", at_snapshot_ms=12.000000, after_snapshot_ms=");
+    refresh();
+    const auto shoulder = std::find_if(states.begin(),states.end(),
+      [](const auto &s) {return s.name=="left_shoulder_yaw";});
+    require(shoulder!=states.end(),"left shoulder feedback map");
+    for (int ms : {12,604,992}) {
+      refresh();
+      shoulder->stamp-=std::chrono::milliseconds(ms);
+      if (ms>1000.*config_.loop.max_motor_feedback_age_s) {
+        rejects([&](){validate_policy_safety(Mode::kDanc,states,latest_imu_);},
+          "stale feedback for left_shoulder_yaw");
+      }
+      rejects([&](){build_commands_for_mode(Mode::kDanc, states);},
+        "older than 10 ms, oldest=left_shoulder_yaw");
+    }
     refresh();
     states.front().velocity=std::numeric_limits<float>::quiet_NaN();
     rejects([&](){validate_policy_safety(Mode::kDanc,states,latest_imu_);}, "stale feedback");
@@ -4329,7 +4346,9 @@ private:
           !std::isfinite(state.torque) || age_s < 0 || age_s > config_.loop.max_motor_feedback_age_s) {
         throw std::runtime_error(
                 to_string(mode) + " safety: stale feedback for " + state.name + " age=" +
-                format_double(age_s, 4) + "s");
+                format_double(age_s, 4) + "s" +
+                (mode==Mode::kDanc && stick_ && motor_manager_ ?
+                 ", " + motor_manager_->feedback_diagnostics(state.name) : ""));
       }
       if (state.status != jljwholebody_hardware::dm_motor::MotorStatus::kEnabled) {
         throw std::runtime_error(
@@ -4531,17 +4550,38 @@ private:
           ", at_snapshot_ms=" + std::to_string(
             std::chrono::duration<double,std::milli>(snapshot_time-oldest->stamp).count()) +
           ", after_snapshot_ms=" + std::to_string(
-            std::chrono::duration<double,std::milli>(now-snapshot_time).count()));
+            std::chrono::duration<double,std::milli>(now-snapshot_time).count()) +
+          (motor_manager_ ? ", " + motor_manager_->feedback_diagnostics(oldest->name) : ""));
       }
       stick_feedback_ms_.store(leg_count==12 ? 1000.*common_leg_age : 0.);
-      jljwholebody_deploy::StickFeedback::Vector q{},v{};
+      // Convert hardware order into policy order only after the all-motor
+      // watchdog. A delayed arm must not advance a fresh knee or ankle.
+      using Feedback = jljwholebody_deploy::StickFeedback;
+      Feedback::Ticks hardware_age{}, policy_age{};
+      hardware_age.fill(6U);  // Unmapped joints are invalid, never fresh.
+      auto ticks_for = [&](const std::string &name) {
+        const auto it=state_lookup.find(name);
+        if (it==state_lookup.end()) throw std::runtime_error("Missing motor feedback: " + name);
+        const double seconds=std::chrono::duration<double>(now-it->second->stamp).count();
+        return static_cast<unsigned>(std::lround(seconds/.002));
+      };
+      for (const auto &b : direct_joint_bindings_) {
+        hardware_age.at(b.joint_index)=ticks_for(b.motor_name);
+      }
+      for (const auto &b : parallel_bindings_) {
+        // Both coordinates were reconstructed from the same motor pair.
+        const auto pair_age=std::max(ticks_for(b.motor_1_name), ticks_for(b.motor_2_name));
+        hardware_age.at(b.pitch_joint_index)=hardware_age.at(b.roll_joint_index)=pair_age;
+      }
+      Feedback::Vector q{},v{};
       for (size_t i=0;i<29;++i) {
         auto j=feedback_index_[i];
         double sign=danc_policy_->hardware_joint(j).direction;
+        policy_age[i]=hardware_age.at(j);
         q[i]=sign*pd_state.positions[j];
         v[i]=sign*pd_state.velocities[j];
       }
-      feedback_.correct(q.data(),v.data(),std::lround(age/.002),
+      feedback_.correct(q.data(),v.data(),policy_age,
         danc_policy_->hardware_joint(feedback_index_[5]).kd);
       for (size_t i=0;i<29;++i) {
         auto j=feedback_index_[i];

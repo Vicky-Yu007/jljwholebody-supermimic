@@ -1,10 +1,8 @@
 # JLJ 全身机器人 · 原行走策略与 SuperMimic 手柄版 22000 步
 
-**默认分支已包含 22000 步手柄版和 IMU 修正，直接克隆即可。** 下次去实验室只排查 IMU 和电机时，先看 [1.1 克隆](#install)，再做 [不使能电机的一键检测](#bench22000)。在已准备好的仓库根目录运行 `bash tools/check22000.sh`，先看左肩 yaw 的结果。
+**默认分支包含原行走策略和 SuperMimic 22000 步手柄版，直接克隆即可。** 首次使用请从[克隆与安装](#install)开始。只检查 IMU 和电机通信时，按[无使能检测](#bench22000)操作。
 
-> **暂缓上机。** 请先读[三次现场切换复盘、仿真结果与复现步骤](offline/stick22000_fixed/README.incident.md)。此分支尚未验证实物 IMU 安装方向和电机反馈时序。下方历史数据与现场操作流程不能作为本次上机许可。
-
-本分支保留两套独立策略。每轮在终端 A 选一套，进入 `fixed` 后只接受该套的行走组合键。本次仅调整 `stick22000` 的姿态解读和接管控制，`loco` 仅用于对照。
+每轮在终端 A 选一套策略，进入 `fixed` 后只接受该套的行走组合键。原行走策略 `loco` 的模型、参数和按键不变。手柄版保留 22000 步权重、原手臂动作和参考首帧，优化了踝关节接管，并按各轴反馈时间补偿。
 
 | 本轮选择 | 进入固定站姿 | 选择行走策略 | 终端 C 应看到 | 摇杆功能 |
 |---|---|---|---|---|
@@ -12,8 +10,6 @@
 | `stick22000` SuperMimic | A + LT | **RB + X** | `mode=danc`、`danc_shadow=false` | 左杆前推直走，回中收步，停稳后可再推 |
 
 **换策略需结束本轮、确认失能、重新建目录，再选另一套。** [单策略启动器](tools/one_policy.sh)给本轮分配独立手柄话题，在原手柄消息发布前过滤组合键。按另一套行走键不会换策略，也不会让机器人停步。两套策略都保留 A + LB 进入弱支撑 `passive`。它不能代替硬件急停。
-
-> **两套入口均只做了离线配置检查，手柄与真机联动仍未验收。** 原版结果保留作历史对照。先断开电机动力完成离线检查和按键验证。肩关节锁住、反馈丢失或 MIT 量程不一致时，两套策略都不要使能。第 3、4 节仅供排除问题并完成验证后现场使用。
 
 两套策略沿用各自的 C++ 配置和模型。部署用的 ONNX、22000 权重分卷、2300 帧参考和配套控制配置均在仓库内。首次使用或更新版本时，用新目录构建并检查。单独复制 ONNX 不会更新控制与反馈补偿。
 
@@ -189,7 +185,7 @@ bash tools/one_policy.sh --check stick22000
 2. 按本轮选择的 [loco 电机配置](src/jljwholebody_hardware/config/dm_motor_whole_body.yaml)或 [22000 电机配置](src/jljwholebody_deploy/config/motors_22000.yaml)逐轴核对型号、CAN 通道、ID、方向、零位和固件 MIT 编码范围。对 22000 版，确认四个 4340 踝电机的配置为速度 ±10 rad/s、力矩 ±40 N·m，腰部并联电机 MIT 力矩为 ±30 N·m。**额定或峰值力矩不能证明固件编码量程相同。** 量程不符会改变指令和反馈，未核实时不要使能。
 3. 在水平地面确认两脚贴地、机身水平、IMU 安装方向、角速度单位（rad/s）和轴符号。用 `ls -l /dev/input/by-id/*event-joystick` 和 `ls -l /dev/serial/by-id/` 核对设备身份和权限。`/dev/dm_imu` 是实验室别名，[示例 udev 规则](src/dm_imu/config/99-dm-imu.rules)只匹配特定序列号，构建不会自动安装。若无此别名，在创建试验目录时填写已核实的串口路径。驱动启动时会向该串口发送配置指令。
 
-**肩部 yaw 须单独核对。** [底层 4340P 的 MIT 默认速度编码](src/jljwholebody_hardware/include/jljwholebody_hardware/dm_motor_types.hpp)为 ±10 rad/s。若上位机读到 `VMAX=20`，先核实固件和实际编解码范围。YAML 中 `max_output_speed: 20` 不能证明协议量程一致。不要靠切换策略或屏蔽反馈绕过问题。
+**肩部 yaw 须单独核对。** `loco` 沿用 [4340P 的 MIT 默认速度量程](src/jljwholebody_hardware/include/jljwholebody_hardware/dm_motor_types.hpp) ±10 rad/s。`stick22000` 在[手柄版电机表](src/jljwholebody_deploy/config/motors_22000.yaml)中为左右肩 yaw 明确设置 ±20 rad/s，力矩量程仍为 ±28 N·m。按所选版本核对驱动器的 `VMAX` 和 `TMAX`。`max_output_speed` 不能替代协议量程。
 
 ### 2.1 A · 识别设备并创建本轮目录
 
@@ -464,6 +460,7 @@ source /opt/ros/humble/setup.bash
 - `Wrong overlay` 时换新终端，退出 Conda 并重建本仓库。不能复用旧的 build/install。
 - `motor startup blocked` 时核对重复发布者、手柄回中、时间戳、IMU 方向及输入频率。运行期间注意 `/deploy/errors` 和 `~/.jljwholebody/deploy_errors.log`。
 - `Stick feedback older than 10 ms` 表示反馈已超过补偿验证范围。按现场规程中止，保留本轮记录，在已确认失能后另做[静态通信检查](#bench22000)。检查总线、线程调度、控制机负载和丢帧。不要放宽阈值继续试走。
+- 手柄版的 10 ms 超时保护覆盖 29 轴。发生超时时，`rx_rejected_since_last` 统计该轴上次成功解码后被拒收的帧，`rx_peers_decoded_since_last` 统计同期同总线其他轴的成功解码数。仅手柄版真机入口启用这些计数。
 - 回退时先确认断电和控制进程退出。保留故障日志、版本号和现场数据，再换回已验证的整套工作区。不要混用两版模型、配置和驱动。
 
 ### 7.1 启动中止诊断
