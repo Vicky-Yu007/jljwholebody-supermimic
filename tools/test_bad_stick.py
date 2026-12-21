@@ -5,6 +5,8 @@ import sys
 import yaml
 node, source, out = map(pathlib.Path, sys.argv[1:])
 for name, expected in [
+        ('imu_convention', 'Invalid 22000 IMU convention'),
+        ('imu_missing', 'Invalid 22000 IMU convention'),
         ('missing', 'Invalid 22000 configuration'), ('pulse', 'Invalid 22000 configuration'),
         ('duplicate', 'Duplicate motor name'), ('wrong_range', 'Unexpected parallel MIT'),
         ('wrong_button', 'Invalid stick gamepad layout'), ('reversed_axis', 'Invalid stick gamepad layout'), ('disabled_trim', 'Invalid 22000 configuration'), ('duration', 'requires one second takeover')]:
@@ -12,7 +14,11 @@ for name, expected in [
     d = data['deployment']
     for section, key in [(d,'motor_config_path'),(d['danc'],'bundle_path'),(d['policy'],'profile_path')]:
         section[key] = str(source.parent/section[key])
-    if name == 'missing':
+    if name == 'imu_convention':
+        d['imu_mount']['orientation_convention'] = 'ros'
+    elif name == 'imu_missing':
+        del d['imu_mount']['orientation_convention']
+    elif name == 'missing':
         d['danc']['bundle_path'] = str(out/'absent')
     elif name == 'pulse':
         d['danc']['stick_pitch_peak_rad'] = .04

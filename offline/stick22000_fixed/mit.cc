@@ -1,4 +1,6 @@
+#include <array>
 #include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
 #include <algorithm>
@@ -20,7 +22,20 @@ extern "C" int setup(){
 // Reconstruct the parallel joint state before applying the same PD observer
 // as the deployment node. Keep the uncorrected state for policy feedback.
 static thread_local jljwholebody_deploy::StickFeedback observer;
-extern "C" void reset_observer() { observer.reset(); }
+using Transfer = jljwholebody_deploy::StickAnkleTransfer;
+static thread_local std::array<Transfer,2> transfer{};
+static thread_local unsigned long cycles=0;
+extern "C" void reset_observer() { observer.reset(); transfer={}; cycles=0; }
+extern "C" int capture_fixed(const double* load, const double* v, const double* kp,
+                              const double* kd, const double* cap) {
+ try {
+   for (int i=0;i<2;++i) {
+     const int j=4+6*i;
+     transfer[i]=Transfer::capture(load[j],v[j],kp[j],kd[j],cap[j]);
+   }
+ } catch (...) { transfer={}; return 1; }
+ return 0;
+}
 extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double* cap,double* tau,double* stats,double* commanded,unsigned age){
  if(age>5 || !(kd[5]>0))return 80;
  double measured_q[29],measured_v[29];
@@ -46,6 +61,7 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  observer.correct(measured_q,measured_v,age,kd[5]);
  auto effort=[&](int j,double target) {
    double demand=kp[j]*(target-measured_q[j])-kd[j]*measured_v[j];
+   if(j==12)demand=jljwholebody_deploy::stick_waist_yaw_effort(demand,cap[j]);
    if(j==3 || j==9)demand=jljwholebody_deploy::stick_knee_effort(demand);
    return std::clamp(demand,-cap[j],cap[j]);
  };
@@ -55,6 +71,7 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  auto &[x,y,u,w,pt,rt]=pair[i];
  double p=q[j],r=q[l],px=stats[7+j],rx=stats[7+l],b,c,z,h;
  double tp=effort(j,pt),tr=effort(l,rt);
+ if(i<2)tp=transfer[i].apply(tp,cycles*.002);
  if(i==2)jljwholebody_deploy::stick_waist_effort(tp,tr);
  commanded[j]=tp;commanded[l]=tr;
  if(!a.joint_to_motor_efforts(px,rx,x,y,tp,tr,b,c,err))return 60+i;
@@ -71,6 +88,7 @@ extern "C" int step(double* q,double* v,double* ref,double* kp,double* kd,double
  int a=(j-15)%7;
  tau[j]=quant(tau[j],j<15?120:a<2?30:a<4?28:10);
  }
+ ++cycles;
  observer.record(commanded);
  return 0;
 }

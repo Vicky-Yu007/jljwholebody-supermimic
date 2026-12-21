@@ -1,7 +1,53 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 namespace jljwholebody_deploy {
+// Only the fixed -> stick path uses this correction. Capture measured JOINT
+// effort in the logical hardware coordinates, after parallel reconstruction.
+// At entry q_ref=q_meas, so PD otherwise drops the entire static load.
+// Retain damping and the existing joint/motor clamps; never integrate effort.
+inline double stick_support_offset(double effort, double velocity, double kp,
+                                   double kd, double limit) {
+  if (!std::isfinite(effort) || !std::isfinite(velocity) ||
+      !std::isfinite(kp) || !std::isfinite(kd) || !std::isfinite(limit) ||
+      kp <= 0. || kd < 0. || limit <= 0.)
+    throw std::runtime_error("Invalid stick handoff state");
+  const double bound = std::min(.14, .5 * limit / kp);
+  return std::clamp((effort + kd * velocity) / kp, -bound, bound);
+}
+inline double stick_support_weight(double elapsed) {
+  const double t = std::clamp(elapsed / .16, 0., 1.);
+  return 1. - t*t*(3. - 2.*t);
+}
+
+// A heavily loaded ankle can exceed the capped position offset. Use a short
+// cross-fade of measured fixed torque and bounded PD torque for pitch alone.
+// The weight is continuous at the position-offset ceiling. No integration,
+// no torque addition, no new limits on the final policy. Never use this
+// correction as a substitute for valid status and current motor feedback.
+struct StickAnkleTransfer {
+  double held=0., fraction=0.;
+  static StickAnkleTransfer capture(double effort, double velocity, double kp,
+                                     double kd, double limit) {
+    const double offset=stick_support_offset(effort,velocity,kp,kd,limit);
+    const double predicted=kp*offset-kd*velocity;
+    const double held=std::clamp(effort,-.75*limit,.75*limit);
+    if (predicted*held<=0.) return {};
+    const double deficit=std::abs(held)-std::abs(predicted);
+    const double f=std::clamp(deficit/(.1*limit),0.,1.);
+    return {held, f*f*(3.-2.*f)};
+  }
+  double apply(double pd, double elapsed) const {
+    if (!std::isfinite(pd) || !std::isfinite(elapsed) || elapsed<0.)
+      throw std::runtime_error("Invalid ankle handoff");
+    if (elapsed>=.060 || fraction==0.) return pd;
+    const double u=elapsed/.060;
+    const double w=(1.-u*u*(3.-2.*u))*fraction;
+    return (1.-w)*pd+w*held;
+  }
+};
+
 inline double stick_stand_offset(double elapsed, double trim) {
   const double u = std::clamp(elapsed / 0.2, 0.0, 1.0);
   return trim*u*u*(3.0-2.0*u);

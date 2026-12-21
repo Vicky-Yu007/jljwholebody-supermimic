@@ -1,6 +1,8 @@
 # JLJ 全身机器人 · 原行走策略与 SuperMimic 手柄版 22000 步
 
-直接克隆[本仓库](https://github.com/Vicky-Yu007/jljwholebody-supermimic)即可取得两套策略。每轮在终端 A 选一套，进入 `fixed` 后只接受该套的行走组合键。无需切换分支或更换权重。
+> **离线候选，暂缓上机。** 请先读[三次现场切换复盘、仿真结果与复现步骤](offline/stick22000_fixed/README.incident.md)。此分支尚未验证实物 IMU 安装方向和电机反馈时序。下方历史数据与现场操作流程不能作为本次上机许可。
+
+本分支保留两套独立策略。每轮在终端 A 选一套，进入 `fixed` 后只接受该套的行走组合键。本次仅调整 `stick22000` 的姿态解读和接管控制，`loco` 仅用于对照。
 
 | 本轮选择 | 进入固定站姿 | 选择行走策略 | 终端 C 应看到 | 摇杆功能 |
 |---|---|---|---|---|
@@ -9,7 +11,7 @@
 
 **换策略需结束本轮、确认失能、重新建目录，再选另一套。** [单策略启动器](tools/one_policy.sh)给本轮分配独立手柄话题，在原手柄消息发布前过滤组合键。按另一套行走键不会换策略，也不会让机器人停步。两套策略都保留 A + LB 进入弱支撑 `passive`。它不能代替硬件急停。
 
-> **新入口尚未做运行验收。** 下面的仿真结果只覆盖原 22000 版。先断开电机动力完成离线检查和按键验证。肩关节锁住、反馈丢失或 MIT 量程不一致时，两套策略都不要使能。第 3、4 节仅供排除问题并完成验证后现场使用。
+> **两套入口均只做了离线配置检查，手柄与真机联动仍未验收。** 原版结果保留作历史对照。先断开电机动力完成离线检查和按键验证。肩关节锁住、反馈丢失或 MIT 量程不一致时，两套策略都不要使能。第 3、4 节仅供排除问题并完成验证后现场使用。
 
 两套策略沿用各自的 C++ 配置和模型。部署用的 ONNX、22000 权重分卷、2300 帧参考和配套控制配置均在仓库内。首次使用或更新版本时，用新目录构建并检查。单独复制 ONNX 不会更新控制与反馈补偿。
 
@@ -47,7 +49,7 @@ sudo apt-get install -y git
 
 ```bash
 test ! -e "$HOME/jlj-stick-22000" || { echo "请换新目录"; exit 1; }
-git clone https://github.com/Vicky-Yu007/jljwholebody-supermimic.git "$HOME/jlj-stick-22000" || exit
+git clone --branch review/stick-22000-imu-handoff https://github.com/Vicky-Yu007/jljwholebody-supermimic.git "$HOME/jlj-stick-22000" || exit
 cd "$HOME/jlj-stick-22000" || exit
 git log -1 --oneline
 head -n 1 README.md

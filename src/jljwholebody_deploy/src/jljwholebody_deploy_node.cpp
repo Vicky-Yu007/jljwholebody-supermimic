@@ -46,6 +46,7 @@
 #include "jljwholebody_deploy/stick_feedback.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
+#include "jljwholebody_deploy/stick_imu_check.hpp"
 #include "jljwholebody_deploy/wholebody_policy.hpp"
 #include "jljwholebody_hardware/dm_motor_manager.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
@@ -794,6 +795,7 @@ struct PolicyConfig
 
 struct ImuMountConfig
 {
+  std::string orientation_convention {"ros"};
   double roll_offset_deg {0.0};
   double pitch_offset_deg {0.0};
   double yaw_offset_deg {0.0};
@@ -920,8 +922,10 @@ struct JoySnapshot
   bool valid {false};
 };
 
+using StickImuCheck = jljwholebody_deploy::StickImuCheck;
 struct ImuSnapshot
 {
+  StickImuCheck::Result alignment {StickImuCheck::Result::Insufficient};
   tf2::Quaternion orientation;
   std::array<double, 3> angular_velocity {0.0, 0.0, 0.0};
   SteadyClock::time_point stamp {};
@@ -1107,6 +1111,10 @@ public:
       throw std::runtime_error("stick_22000_live requires the dedicated handoff profile and live mode");
     }
     if (handoff) {
+      if (config_.imu_mount.orientation_convention != "dm_l1_euler_xy_reversed") {
+        throw std::runtime_error("Invalid 22000 IMU convention. Check the DM-L1 sensor profile.");
+      }
+      RCLCPP_INFO(get_logger(), "22000 IMU: DM-L1 Euler XY convention before mount and filter, gyro unchanged");
       if (!stick_ || !compensate_ || !danc_policy_ || danc_policy_->frame_count()!=2300 ||
           !config_.danc_shadow_mode || config_.loop.enable_on_start ||
           !config_.loop.disable_on_exit || !config_.policy.shadow_mode ||
@@ -1465,6 +1473,8 @@ private:
 
     const auto imu_mount = deploy["imu_mount"];
     if (imu_mount) {
+      config_.imu_mount.orientation_convention =
+        imu_mount["orientation_convention"].as<std::string>("ros");
       config_.imu_mount.roll_offset_deg = imu_mount["roll_offset_deg"] ?
         imu_mount["roll_offset_deg"].as<double>() : config_.imu_mount.roll_offset_deg;
       config_.imu_mount.pitch_offset_deg = imu_mount["pitch_offset_deg"] ?
@@ -2369,6 +2379,33 @@ private:
     auto require = [](bool ok, const char * what) {
       if (!ok) throw std::runtime_error(std::string("Stick offline check: ") + what);
     };
+    // Exercise the actual callback offline, including xyzw ordering, nonzero
+    // yaw, antipodal quaternions, mount offset, timestamps and raw gyro signs.
+    imu_mount_offset_ = quaternion_from_rpy_degrees(
+      config_.imu_mount.roll_offset_deg, config_.imu_mount.pitch_offset_deg,
+      config_.imu_mount.yaw_offset_deg);
+    require(std::abs(imu_mount_offset_.w()-1.)<1e-12, "unexpected stick IMU mount");
+    for (const double sign : {-1., 1.}) {
+      auto msg = std::make_shared<sensor_msgs::msg::Imu>();
+      tf2::Quaternion measured, expected;
+      measured.setRPY(-.04, .03, 2.5);
+      expected.setRPY(.04, -.03, 2.5);
+      msg->orientation.x = sign*measured.x();
+      msg->orientation.y = sign*measured.y();
+      msg->orientation.z = sign*measured.z();
+      msg->orientation.w = sign*measured.w();
+      msg->angular_velocity.x=.1;
+      msg->angular_velocity.y=-.11;
+      msg->angular_velocity.z=.03;
+      msg->header.stamp=now();
+      on_imu(msg);
+      require(latest_imu_.valid && std::abs(latest_imu_.orientation.dot(expected))>1.-1e-10 &&
+        latest_imu_.angular_velocity==std::array<double, 3>{.1,-.11,.03},
+        "DM-L1 orientation conversion or gyro sign");
+      latest_imu_={};
+      stick_imu_check_.reset();
+      filtered_imu_valid_=false;
+    }
     config_.danc_shadow_mode = false;
     fixed_hold_positions_ = fixed_transition_start_positions_ = config_.policy.default_joint_positions;
     fixed_transition_start_time_ = SteadyClock::now() - std::chrono::seconds(5);
@@ -2432,6 +2469,23 @@ private:
       require(std::abs(latest_commanded_targets_[j]-danc_start_positions_[j]+.04)<.0001 &&
         std::abs(latest_commanded_torques_[j]+4.8)<.02, "ankle takeover pulse");
     }
+    // Validate a loaded knee through the actual fixed->danc entry and MIT path.
+    current_mode_.store(Mode::kFixed);
+    const auto knee=feedback_index_[3];
+    const auto ankle=feedback_index_[4];
+    current_joint_state_.efforts[ankle]=26.;
+    current_joint_state_.velocities[ankle]=0.;
+    current_joint_state_.efforts[knee]=-10.;
+    current_joint_state_.velocities[knee]=0.;
+    transition_to_mode(Mode::kDanc, "offline_load_test", Mode::kFixed);
+    for (auto & state: states) state.stamp=SteadyClock::now();
+    (void)build_commands_for_mode(Mode::kDanc,states);
+    require(std::abs(latest_commanded_torques_[knee]+10.)<.1, "loaded knee handoff");
+    require(std::abs(latest_commanded_torques_[ankle]-26.)<.2, "loaded ankle handoff");
+    current_joint_state_.efforts[ankle]=0.;
+    current_joint_state_.efforts[knee]=0.;
+    latest_joy_.stamp=latest_imu_.stamp=SteadyClock::now();
+    step_danc_once(SteadyClock::now());
     // Reuse the ROS command mapping and ONNX history. This tests the input
     // sequence on a static pose; the separate MuJoCo audit tests dynamics.
     for (int t=1;t<1300;++t) {
@@ -2463,7 +2517,13 @@ private:
     rejects([&](){step_danc_once(SteadyClock::now());}, "fresh IMU");
     refresh();
     states.front().stamp-=std::chrono::milliseconds(12);
-    rejects([&](){build_commands_for_mode(Mode::kDanc, states);}, "older than 10 ms");
+    rejects([&](){build_commands_for_mode(Mode::kDanc, states);},
+      "older than 10 ms, oldest=" + states.front().name + ", age_ms=");
+    refresh();
+    const auto synthetic_snapshot=states.front().stamp;
+    states.back().stamp-=std::chrono::milliseconds(12);
+    rejects([&](){build_commands_for_mode(Mode::kDanc, states, nullptr, synthetic_snapshot);},
+      ", at_snapshot_ms=12.000000, after_snapshot_ms=");
     refresh();
     states.front().velocity=std::numeric_limits<float>::quiet_NaN();
     rejects([&](){validate_policy_safety(Mode::kDanc,states,latest_imu_);}, "stale feedback");
@@ -3177,6 +3237,7 @@ private:
       {
         std::lock_guard<std::mutex> guard(imu_mutex_);
         latest_imu_.valid = false;
+        stick_imu_check_.reset();
         filtered_imu_valid_ = false;
       }
       RCLCPP_WARN_THROTTLE(
@@ -3185,6 +3246,11 @@ private:
         2000,
         "Invalid or stale IMU sample.");
       return;
+    }
+    if (stick_ && config_.imu_mount.orientation_convention == "dm_l1_euler_xy_reversed") {
+      const auto q = jljwholebody_deploy::stick_dm_l1_xyzw(
+        raw_orientation.x(), raw_orientation.y(), raw_orientation.z(), raw_orientation.w());
+      raw_orientation = tf2::Quaternion(q[0], q[1], q[2], q[3]);
     }
     raw_orientation.normalize();
 
@@ -3208,6 +3274,11 @@ private:
 
     {
       std::lock_guard<std::mutex> lock(imu_mutex_);
+      if (stick_) {
+        snapshot.alignment = stick_imu_check_.sample(
+          rclcpp::Time(message->header.stamp).nanoseconds(),
+          compute_projected_gravity(snapshot.orientation), snapshot.angular_velocity);
+      }
       latest_imu_ = apply_imu_filter_locked(snapshot);
     }
 
@@ -3365,6 +3436,7 @@ private:
       try {
         (void)motor_manager_->poll_once(std::chrono::milliseconds(0));
         const auto states = motor_manager_->snapshot_states();
+        const auto snapshot_time = SteadyClock::now();
         fresh_feedback_count = count_fresh_feedback(states, loop_start);
         warn_if_feedback_freshness_collapsed(states, loop_start, fresh_feedback_count);
         if (!states.empty()) {
@@ -3416,6 +3488,9 @@ private:
             RCLCPP_WARN(get_logger(), "Center the stick and press RB+X again.");
           } else if (stick_ && !stick_imu_ready(imu, SteadyClock::now())) {
             RCLCPP_WARN(get_logger(), "Stay in fixed: check IMU age, tilt and body rate before retrying RB+X.");
+          } else if (stick_ && imu.alignment != StickImuCheck::Result::Consistent) {
+            RCLCPP_WARN(get_logger(), "Stay in fixed: IMU orientation/gyro %s. Check sensor axes offline.",
+              imu.alignment == StickImuCheck::Result::Conflict ? "conflict" : "insufficient motion data");
           } else {
             transition_to_mode(Mode::kDanc, "joystick", Mode::kFixed);
           }
@@ -3461,7 +3536,7 @@ private:
             mode = current_mode_.load();
           }
         }
-        const auto commands = build_commands_for_mode(mode, states, &imu);
+        const auto commands = build_commands_for_mode(mode, states, &imu, snapshot_time);
         maybe_record_tracking_sample(mode, loop_start, imu);
         if (mode == current_mode_.load()) {
           if (config_.loop.command_timeout_ms == 0) {
@@ -3979,6 +4054,13 @@ private:
       return;
     }
 
+    // Control thread only. Throttle before building a 29-axis report.
+    // The safety checks below the call site still run at every control tick.
+    if (stick_) {
+      if (cycle_start < next_feedback_report_) return;
+      next_feedback_report_ = cycle_start + std::chrono::seconds(1);
+    }
+
     std::unordered_map<std::string, const MotorState *> state_lookup;
     state_lookup.reserve(states.size());
     for (const auto & state : states) {
@@ -4285,7 +4367,8 @@ private:
 
   std::vector<NamedMitCommand> build_commands_for_mode(
     const Mode mode,
-    const std::vector<MotorState> & states, const ImuSnapshot * imu = nullptr)
+    const std::vector<MotorState> & states, const ImuSnapshot * imu = nullptr,
+    const SteadyClock::time_point snapshot_time = SteadyClock::now())
   {
     if (mode != Mode::kFixed) stand_damping_.reset();
     const bool danc_driving = mode == Mode::kDanc && !config_.danc_shadow_mode;
@@ -4307,6 +4390,9 @@ private:
     std::vector<double> fixed_transition_targets;
     std::vector<double> fixed_transition_start_positions;
     std::vector<double> policy_transition_start_positions;
+    std::array<double,29> support_offset{};
+    std::array<jljwholebody_deploy::StickAnkleTransfer,2> ankle_transfer{};
+    double ankle_elapsed=0.;
     SteadyClock::time_point fixed_transition_start_time {};
     double fixed_transition_duration_s {0.0};
     SteadyClock::time_point policy_transition_start_time {};
@@ -4326,6 +4412,8 @@ private:
       } else if (danc_driving) {
         policy_targets = danc_targets_;
         policy_transition_start_positions = danc_start_positions_;
+        support_offset = danc_support_offset_;
+        ankle_transfer = danc_ankle_transfer_;
         policy_transition_start_time = danc_start_time_;
         takeover_duration_s = config_.danc_takeover_duration_s;
       }
@@ -4374,6 +4462,7 @@ private:
     } else if (mode == Mode::kLoco || danc_driving) {
       const double elapsed_s = std::chrono::duration<double>(
         SteadyClock::now() - policy_transition_start_time).count();
+      ankle_elapsed=elapsed_s;
       if (takeover_duration_s > 1e-9 && elapsed_s < takeover_duration_s)
       {
         fixed_transition_targets = blend_vectors(
@@ -4382,6 +4471,13 @@ private:
           danc_driving && stick_ && compensate_ ?
             jljwholebody_deploy::stick_takeover_weight(elapsed_s, takeover_duration_s) :
             smoothstep01(elapsed_s / takeover_duration_s));
+        if (danc_driving && stick_ && compensate_) {
+          const double w = jljwholebody_deploy::stick_support_weight(elapsed_s);
+          for (std::size_t i=0; i<15; ++i) {
+            const auto j=feedback_index_[i];
+            fixed_transition_targets.at(j) += w * support_offset[j];
+          }
+        }
         if (danc_driving && stick_ && compensate_ && config_.stick_pitch_peak_rad != 0.0) {
           const double delta = jljwholebody_deploy::stick_takeover_offset(
             elapsed_s, takeover_duration_s, config_.stick_pitch_peak_rad);
@@ -4412,11 +4508,15 @@ private:
       // A stale arm must still trip the watchdog, but it must not cause
       // the policy to predict ahead of freshly sampled legs.
       double age=0, common_leg_age=0.010;
+      const MotorState *oldest=nullptr;
       unsigned leg_count=0;
       for (const auto &motor:states) {
         if (!motor.valid || motor.stamp>now) throw std::runtime_error("Invalid motor feedback time");
         const auto sample_age=std::chrono::duration<double>(now-motor.stamp).count();
-        age=std::max(age,sample_age);
+        if (sample_age>age) {
+          oldest=&motor;
+          age=sample_age;
+        }
         if (motor.name.find("_hip_")!=std::string::npos ||
             motor.name.find("_knee")!=std::string::npos ||
             motor.name.find("_ankle_parallel_")!=std::string::npos) {
@@ -4424,7 +4524,15 @@ private:
           ++leg_count;
         }
       }
-      if (age>0.010) throw std::runtime_error("Stick feedback older than 10 ms");
+      if (age>0.010) {
+        throw std::runtime_error("Stick feedback older than 10 ms, oldest=" +
+          oldest->name + ", age_ms=" + std::to_string(1000.*age) +
+          ", bus=" + oldest->interface_name +
+          ", at_snapshot_ms=" + std::to_string(
+            std::chrono::duration<double,std::milli>(snapshot_time-oldest->stamp).count()) +
+          ", after_snapshot_ms=" + std::to_string(
+            std::chrono::duration<double,std::milli>(now-snapshot_time).count()));
+      }
       stick_feedback_ms_.store(leg_count==12 ? 1000.*common_leg_age : 0.);
       jljwholebody_deploy::StickFeedback::Vector q{},v{};
       for (size_t i=0;i<29;++i) {
@@ -4575,6 +4683,12 @@ private:
           danc_effort(binding.roll_joint_index, roll_target, pd_state) :
           roll_kp * (roll_target - current_roll) -
           roll_kd * logical_state.velocities[binding.roll_joint_index];
+        if (danc_driving && stick_ && compensate_) {
+          for (std::size_t side=0; side<2; ++side) {
+            if (binding.pitch_joint_index==feedback_index_[4+6*side])
+              pitch_effort=ankle_transfer[side].apply(pitch_effort,ankle_elapsed);
+          }
+        }
         if (danc_driving && compensate_ && binding.pitch_joint_index==feedback_index_[14] &&
             binding.roll_joint_index==feedback_index_[13]) {
           jljwholebody_deploy::stick_waist_effort(pitch_effort,roll_effort);
@@ -4675,7 +4789,11 @@ private:
       throw std::runtime_error("danc joint effort is not finite");
     }
     const bool knee = compensate_ && (index==feedback_index_[3] || index==feedback_index_[9]);
-    return std::clamp(knee ? jljwholebody_deploy::stick_knee_effort(effort) : effort,
+    const bool yaw = stick_ && compensate_ && index==feedback_index_[12];
+    const double shaped = yaw ?
+      jljwholebody_deploy::stick_waist_yaw_effort(effort, joint.effort_limit) :
+      (knee ? jljwholebody_deploy::stick_knee_effort(effort) : effort);
+    return std::clamp(shaped,
       -joint.effort_limit, joint.effort_limit);
   }
 
@@ -5834,6 +5952,27 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
         last_policy_raw_action_.assign(config_.policy.joint_names.size(), 0.0F);
       }
       if (next_mode == Mode::kDanc) {
+        danc_support_offset_.fill(0.);
+        danc_ankle_transfer_={};
+        if (previous_mode == Mode::kFixed && stick_ && compensate_ && !config_.danc_shadow_mode) {
+          // The first command goes through the same per-motor age, status
+          // and output limits as all subsequent stick commands.
+          if (!joint_state.valid || joint_state.efforts.size()!=29 ||
+              joint_state.velocities.size()!=29 || joint_state.positions.size()!=29)
+            throw std::runtime_error("Incomplete fixed support snapshot");
+          for (std::size_t i=0; i<15; ++i) {
+            const auto j=feedback_index_[i];
+            const auto &joint=danc_policy_->hardware_joint(j);
+            danc_support_offset_[j]=jljwholebody_deploy::stick_support_offset(
+              joint_state.efforts[j], joint_state.velocities[j], joint.kp,
+              i>=12 ? 5.0 : joint.kd, joint.effort_limit);
+            if (i==4 || i==10) {
+              danc_ankle_transfer_[i==4 ? 0 : 1]=jljwholebody_deploy::StickAnkleTransfer::capture(
+                joint_state.efforts[j], joint_state.velocities[j], joint.kp, joint.kd,
+                joint.effort_limit);
+            }
+          }
+        }
         danc_start_positions_ = danc_targets_ = joint_state.positions;
         danc_start_time_ = danc_last_policy_time_ = transition_time;
         danc_frame_ = 0U;
@@ -5997,6 +6136,7 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   JoySnapshot latest_joy_;
 
   std::mutex imu_mutex_;
+  StickImuCheck stick_imu_check_;
   ImuSnapshot latest_imu_;
   ImuSnapshot filtered_imu_;
   bool filtered_imu_valid_ {false};
@@ -6015,6 +6155,9 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   std::vector<float> last_policy_raw_action_;
   std::vector<double> danc_targets_;
   std::vector<double> danc_start_positions_;
+  SteadyClock::time_point next_feedback_report_{};
+  std::array<double,29> danc_support_offset_{};
+  std::array<jljwholebody_deploy::StickAnkleTransfer,2> danc_ankle_transfer_{};
   SteadyClock::time_point danc_start_time_ {};
   SteadyClock::time_point danc_last_policy_time_ {};
   std::size_t danc_frame_ {0U};

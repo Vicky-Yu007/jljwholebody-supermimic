@@ -13,6 +13,14 @@ inline double stick_soft_effort(double demand, double onset, double span) {
   if (excess<=0.) return demand;
   return std::copysign(onset+span*std::tanh(excess/span),demand);
 }
+// Direct-drive waist yaw is independent of the two parallel waist motors.
+// Preserve low-load stiffness. Bend high demands smoothly before the logical
+// joint clamp, keeping 5% headroom. Do not change the hardware limits.
+inline double stick_waist_yaw_effort(double demand, double limit) {
+  if (!std::isfinite(limit) || limit <= 0.)
+    throw std::runtime_error("Invalid waist yaw limit");
+  return stick_soft_effort(demand, .75*limit, .20*limit);
+}
 inline double stick_knee_effort(double demand) {
   return stick_soft_effort(demand,90.,22.);
 }

@@ -25,6 +25,43 @@ offset.restype=ct.c_double
 weight=ct.CDLL("./takeover.so").weight
 weight.argtypes=[ct.c_double]*2
 weight.restype=ct.c_double
+_takeover=ct.CDLL("./takeover.so")
+_quat=np.ctypeslib.ndpointer(np.float64,ndim=1,shape=(4,),flags='C_CONTIGUOUS')
+_takeover.dm_l1_wxyz.argtypes=[_quat,_quat]
+_takeover.dm_l1_wxyz.restype=None
+
+def dm_l1_decode(raw):
+ out=np.empty(4)
+ _takeover.dm_l1_wxyz(np.ascontiguousarray(raw,dtype=float),out)
+ return out
+
+def sensor_rotation(world_q, rotation):
+ # Sensor emulator emits Euler signs observed in three logs. True tilt
+ # is measured separately before we decode the synthetic sensor packet.
+ raw=world_q.copy()
+ raw[1:3]*=-1.
+ decoded=dm_l1_decode(raw)
+ if not np.array_equal(decoded,world_q): raise RuntimeError('IMU convention mismatch')
+ mj.mju_quat2Mat(rotation,decoded)
+
+_support_vector=np.ctypeslib.ndpointer(np.float64,ndim=1,shape=(29,),flags='C_CONTIGUOUS')
+_takeover.support_snapshot.argtypes=[_support_vector]*6
+_takeover.support_snapshot.restype=ct.c_int
+support_weight=_takeover.support_weight
+support_weight.argtypes=[ct.c_double]
+support_weight.restype=ct.c_double
+lib.capture_fixed.argtypes=[_support_vector]*5
+lib.capture_fixed.restype=ct.c_int
+def capture_fixed(effort,velocity,stiffness,damping):
+ args=[np.ascontiguousarray(x,dtype=np.float64) for x in (effort,velocity,stiffness,damping,limits)]
+ if lib.capture_fixed(*args): raise ValueError("Bad ankle handoff snapshot")
+
+def support_snapshot(effort, velocity, stiffness, damping):
+ out=np.zeros(29)
+ args=[np.ascontiguousarray(x,dtype=np.float64) for x in (effort,velocity,stiffness,damping,limits)]
+ if _takeover.support_snapshot(*args,out): raise ValueError("Bad fixed support snapshot")
+ return out
+
 def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, release_test=None):
  name,roll,pitch,feedback,lag,onset=args
  for j in range(15,29):
@@ -41,8 +78,12 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
  d=mj.MjData(m);d.qpos[:]=q;d.qpos[:7]=pitched_root_pose(m,q,a,b)[0];d.qvel[4]=rate;mj.mj_forward(m,d)
  if initial is not None:d=initial
  origin=d.qpos.copy()
+ # The simulator's fixed PD has already converted motor torque back to
+ # logical effort. Undo actuator ordering before capturing the held load.
+ support=support_snapshot(d.ctrl[np.argsort(ids)],d.qvel[6:],kp,kd) if initial is not None else np.zeros(29)
  assert 0<=feedback<=5 and m.opt.timestep==.002
  lib.reset_observer()
+ if initial is not None: capture_fixed(d.ctrl[np.argsort(ids)],d.qvel[6:],kp,kd)
  e=Native(Path.cwd(),1);e.reset();e.feedback_ms=2*feedback
  commanded=np.zeros(29);requested=np.zeros(29)
  stat=np.zeros(94);tau=np.zeros(29);r=np.empty(9);states=[];targets=[];buf=[];direct_hits=0;speed=[];tilt=[];x=[];error=0;drift=0;phase=''
@@ -50,6 +91,7 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
  for t in range((100 if screen else ticks) if viewer is None else 10**9):
   if t==550:d.qvel[1]+=side
   mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
+  sensor_rotation(d.qpos[3:7],r)
   obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9],[math.atan2(r[3],r[0])]])
   if t:
    if feedback:obs[:29],obs[29:58]=buf[max(0,len(buf)-feedback)]
@@ -74,7 +116,9 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
   for sub in range(10):
    elapsed=(10*t+sub)*.002
    val=origin[7:]+weight(elapsed,duration)*(target-origin[7:]) if elapsed<duration else target
-   if elapsed<duration:val[[4,10]]+=offset(elapsed,duration,peak)
+   if elapsed<duration:
+    val+=support_weight(elapsed)*support
+    val[[4,10]]+=offset(elapsed,duration,peak)
    buf.append((d.qpos[7:].copy(),d.qvel[6:].copy()))
    pos,vel=buf[max(0,len(buf)-1-feedback)]
    requested=np.maximum(requested,abs(kp*(np.clip(val,lo,hi)-pos)-kd*vel))

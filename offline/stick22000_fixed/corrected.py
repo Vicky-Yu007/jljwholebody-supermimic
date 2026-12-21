@@ -1,6 +1,8 @@
 from acceptance import *
 base=Path('src/jljwholebody_deploy/config')
 cfg=yaml.safe_load((base/'deploy.stick_22000.yaml').read_text())['deployment']
+if cfg['imu_mount']['orientation_convention'] != 'dm_l1_euler_xy_reversed':
+ raise ValueError('Expected the recorded DM-L1 sensor profile')
 f=cfg['modes']['fixed']
 active=base/cfg['policy']['profile_path']
 prof=yaml.safe_load((active.parent/yaml.safe_load(active.read_text())['active_profile']).read_text())['policy_profile']

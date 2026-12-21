@@ -32,13 +32,17 @@ def check(positive):
                 # Separate objects so injecting a stale IMU stamp cannot age the joystick.
                 sample.header.stamp=src.get_clock().now().to_msg()
                 if not positive:
-                    if t<2: joy.axes[1]=-1.
-                    elif t<4: sample.orientation.w=0.
-                    elif t<6: sample.angular_velocity.x=float('nan')
-                    elif t<8: sample.orientation.x=1.
-                    elif t<10: joy.axes=[]
-                    elif t<12: joy.buttons[2]=1
-                    elif t<13.5: joy.header.stamp.sec-=2
+                    # Discovery runs inside the node's 15-second preflight.
+                    # Each error must span two 500 ms diagnostics even when
+                    # discovery takes a few seconds. Start the last at 8.75 s.
+                    case = int(t / 1.25)
+                    if case == 0: joy.axes[1]=-1.
+                    elif case == 1: sample.orientation.w=0.
+                    elif case == 2: sample.angular_velocity.x=float('nan')
+                    elif case == 3: sample.orientation.x=1.
+                    elif case == 4: joy.axes=[]
+                    elif case == 5: joy.buttons[2]=1
+                    elif case == 6: joy.header.stamp.sec-=2
                     else: sample.header.stamp.sec-=2
                 pad.publish(joy)
                 imu.publish(sample)

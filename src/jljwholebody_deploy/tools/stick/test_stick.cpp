@@ -2,6 +2,7 @@
 #include "jljwholebody_deploy/stick_feedback.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
+#include "jljwholebody_deploy/stick_imu_check.hpp"
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -17,7 +18,36 @@ struct Bounds {
   Joint policy_joint(std::size_t i) const { return {28-i}; }
 };
 
+static void check_imu_alignment() {
+  using Check = jljwholebody_deploy::StickImuCheck;
+  using Result = Check::Result;
+  auto run=[](double sx, double sy, double amplitude) {
+    Check check;
+    auto result=Result::Insufficient;
+    for (int i=0;i<=1200;++i) {
+      const double t=.001*i;
+      const double x=amplitude*std::sin(7*t), y=amplitude*std::cos(5*t);
+      const double z=-std::sqrt(1.-x*x-y*y);
+      Check::Gravity g{float(x),float(y),float(z)};
+      Check::Gyro w{sy*(-5.*amplitude*std::sin(5*t))/z,
+                    -sx*(7.*amplitude*std::cos(7*t))/z,0.};
+      result=check.sample(1000000000LL+i*1000000LL,g,w);
+      if (i<1000) assert(result==Result::Insufficient);
+    }
+    assert(check.sample(2250000000LL,{0.f,0.f,-1.f},{0.,0.,0.})==Result::Insufficient);
+    return result;
+  };
+  assert(run(1.,1.,.01)==Result::Consistent);
+  assert(run(1.,1.,.00015)==Result::Consistent);
+  assert(run(1.,1.,0.)==Result::Insufficient);
+  assert(run(-1.,1.,.01)==Result::Conflict);
+  assert(run(1.,-1.,.01)==Result::Conflict);
+  assert(run(1.,5.,.01)==Result::Conflict);
+  assert(run(0.,1.,.01)==Result::Insufficient);
+}
+
 static void check_takeover() {
+  check_imu_alignment();
   using namespace jljwholebody_deploy;
   assert(stick_takeover_weight(0.,1.)==0. && stick_takeover_weight(1.,1.)==1.);
   assert(stick_takeover_weight(.25,1.)>.5);
@@ -39,6 +69,34 @@ static void check_takeover() {
   assert(damping.step(1.2,0.,1.,true)==0.);
   assert(damping.step(.4,-.04,0.,true)==-.04);
   assert(stick_takeover_offset(.5,1.,-.04)==-.04);
+  assert(std::abs(120.*stick_support_offset(12.96,.02,120.,2.5,40.) - 2.5*.02 - 12.96)<1e-10);
+  assert(std::abs(stick_support_offset(-100.,0.,120.,2.5,40.) + .14)<1e-12);
+  for (double sign : {-1.,1.}) {
+    auto transfer=StickAnkleTransfer::capture(sign*26.,0.,120.,2.5,40.);
+    assert(std::abs(transfer.apply(sign*16.8,0.)-sign*26.)<1e-9);
+    assert(transfer.apply(sign*16.8,.060)==sign*16.8);
+    assert(std::abs(transfer.apply(-sign*10.,.030)-sign*8.)<1.e-9);
+    auto regular=StickAnkleTransfer::capture(sign*12.,0.,120.,2.5,40.);
+    auto extreme=StickAnkleTransfer::capture(sign*100.,0.,120.,2.5,40.);
+    for (int i=0;i<=100;++i) {
+      const double t=i*.001;
+      assert(std::abs(regular.apply(2.,t)-2.)<1.e-12);
+      const double out=extreme.apply(sign*16.8,t);
+      assert(sign*out>=16.8 && sign*out<=30.);
+      if (i) assert(sign*out<=sign*extreme.apply(sign*16.8,(i-1)*.001));
+      for (const double pd : {-40.,-20.,0.,20.,40.}) {
+        const double a=transfer.apply(pd,t);
+        assert(a>=std::min(pd,sign*26.)-1.e-10 && a<=std::max(pd,sign*26.)+1.e-10);
+      }
+    }
+  }
+  assert(stick_support_weight(0.)==1. && stick_support_weight(.16)==0.);
+  for (unsigned i=1; i<=500; ++i)
+    assert(stick_support_weight(i*.002)<=stick_support_weight((i-1)*.002));
+  bool bad=false;
+  try { (void)stick_support_offset(NAN,0.,120.,2.5,40.); }
+  catch (const std::runtime_error &) { bad=true; }
+  assert(bad);
 }
 
 static void check_heading() {
@@ -144,6 +202,15 @@ static void check_attitude(const YAML::Node &p) {
 }
 
 static void check_effort() {
+  using jljwholebody_deploy::stick_waist_yaw_effort;
+  double prev=0.;
+  for (int i=0; i<1000; ++i) {
+    const double raw=i*.1;
+    const double out=stick_waist_yaw_effort(raw,40.);
+    assert(out>=prev && out<=38. && out==-stick_waist_yaw_effort(-raw,40.));
+    assert(raw<=30. ? out==raw : out<raw);
+    prev=out;
+  }
   using jljwholebody_deploy::stick_knee_effort;
   using jljwholebody_deploy::stick_waist_effort;
   double last=0;

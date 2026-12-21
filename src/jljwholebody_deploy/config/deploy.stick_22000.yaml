@@ -40,6 +40,9 @@ deployment:
     policy_cpu: -2  # Last online CPU; use -1 to disable affinity.
 
   imu_mount:
+    # The recorded DM-IMU-L1 driver publishes raw ZYX Euler angles.
+    # This is not a mounting rotation and must not be applied twice.
+    orientation_convention: dm_l1_euler_xy_reversed
     roll_offset_deg: 0.0
     pitch_offset_deg: 0.0
     yaw_offset_deg: 0.0
