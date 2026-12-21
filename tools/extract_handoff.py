@@ -2,6 +2,7 @@
 """Read one closed ROS 2 Humble SQLite bag, never play it or initialize a ROS node."""
 import csv
 import math
+import re
 import sqlite3
 import sys
 import tempfile
@@ -20,6 +21,23 @@ EVENTS = {MODE: String, "/deploy/status": String, "/deploy/errors": String,
           "/imu/status": String, "/rosout": Log}
 TYPES = {**STREAMS, **EVENTS}
 WINDOW_NS = 2_000_000_000
+SESSION_JOY = re.compile(r"/jlj_one_(loco|stick22000)_[0-9a-f]{16}/joy")
+
+
+def bag_inputs(db, trial):
+    """Identify the actual selected stream. Never merge different sessions."""
+    names = {name for (name,) in db.execute("SELECT name FROM topics")
+             if name == "/joy" or SESSION_JOY.fullmatch(name)}
+    marker = trial / "selected_joy_topic"
+    if marker.is_file():
+        name = marker.read_text().strip()
+        if not SESSION_JOY.fullmatch(name):
+            raise ValueError("本轮手柄话题格式异常")
+        names.add(name)
+    if len(names) > 1:
+        raise ValueError("存在多个手柄话题或本轮目录与录包不符，请核对原包")
+    name = next(iter(names), "/joy")
+    return name, "loco" if name.startswith("/jlj_one_loco_") else "danc"
 
 
 def read(db, predicate, args):
@@ -27,6 +45,8 @@ def read(db, predicate, args):
              FROM messages m JOIN topics t ON m.topic_id=t.id
              WHERE """ + predicate + " ORDER BY m.timestamp, m.id"
     for t, topic, kind, encoding, data in db.execute(sql, args):
+        if SESSION_JOY.fullmatch(topic):
+            topic = "/joy"  # Normalize only after bag_inputs checked the unique stream.
         cls = TYPES.get(topic)
         if cls is None:
             continue
@@ -52,7 +72,7 @@ def table(stack, folder, name, header):
     return writer
 
 
-def transitions(db, out):
+def transitions(db, out, target):
     marks, logs = [], []
     previous = None
     with ExitStack() as stack:
@@ -62,11 +82,11 @@ def transitions(db, out):
             dst.writerow([t, topic, source_time(msg), event_text(msg)])
             if topic == MODE:
                 print("模式", t, msg.data)
-                if previous == "fixed" and msg.data == "danc":
+                if previous == "fixed" and msg.data == target:
                     marks.append(t)
                 previous = msg.data
             elif (topic == "/rosout" and msg.name == "jljwholebody_deploy"
-                  and "Mode transition: fixed -> danc (" in msg.msg):
+                  and f"Mode transition: fixed -> {target} (" in msg.msg):
                 logs.append((t, source_time(msg)))
     return marks, logs
 
@@ -86,7 +106,7 @@ def value(seq, i):
     return seq[i] if i < len(seq) else ""
 
 
-def export_window(db, folder, t0, logs):
+def export_window(db, folder, t0, logs, target, joy_topic):
     folder.mkdir()
     seen = defaultdict(list)
     missing_joints = invalid_orientation = 0
@@ -118,7 +138,8 @@ def export_window(db, folder, t0, logs):
             else:
                 events.writerow(b + [topic, event_text(msg)])
 
-    desc = ["以 /deploy/mode 的 danc 接收时刻为零，无法精确定位首帧电机指令。",
+    desc = [f"以 /deploy/mode 的 {target} 接收时刻为零，无法精确定位首帧电机指令。",
+            f"fixed → {target}，表中 /joy 来自 {joy_topic}",
             f"t0_ns={t0}", "source_ns 为消息自带时间戳，空白代表消息无此字段。"]
     nearest = min(logs, key=lambda pair: abs(pair[0] - t0), default=None)
     if nearest and abs(nearest[0] - t0) < 500_000_000:
@@ -163,13 +184,14 @@ def extract(bag):
             raise ValueError("SQLite 校验异常，请保留原始目录与所有附属文件。")
         out = Path(tempfile.mkdtemp(prefix="handoff_", dir=bag.parent))
         print("离线结果", out)
-        marks, logs = transitions(db, out)
+        joy_topic, target = bag_inputs(db, bag.parent)
+        marks, logs = transitions(db, out, target)
         if not marks:
-            print("没有录到相邻的 fixed → danc 模式消息。请核查 all_events.csv 和启动日志。")
+            print(f"没有录到相邻的 fixed → {target} 模式消息。请核查 all_events.csv 和启动日志。")
             return 2
         issues = False
         for i, t0 in enumerate(marks, 1):
-            issues |= export_window(db, out / f"switch_{i:02d}", t0, logs)
+            issues |= export_window(db, out / f"switch_{i:02d}", t0, logs, target, joy_topic)
         return 3 if issues else 0
 
 

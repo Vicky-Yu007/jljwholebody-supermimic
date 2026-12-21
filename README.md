@@ -1,8 +1,17 @@
-# JLJ 全身机器人 · SuperMimic 手柄版 22000 步
+# JLJ 全身机器人 · 原行走策略与 SuperMimic 手柄版 22000 步
 
-**直接克隆[本仓库](https://github.com/Vicky-Yu007/jljwholebody-supermimic)即可获得 22000 步手柄版。** 无需切换分支，也无需另找训练仓库、权重或参考动作。部署用的 ONNX、六份权重分卷、2300 帧参考和控制配置都在仓库里。构建时自动合并权重并校验。
+直接克隆[本仓库](https://github.com/Vicky-Yu007/jljwholebody-supermimic)即可取得两套策略。每轮在终端 A 选一套，进入 `fixed` 后只接受该套的行走组合键。无需切换分支或更换权重。
 
-左杆前推直走，松杆收步，停稳后可再次前推。当前不支持转向、后退或连续调速。**本版通过了离线软件检查和指定的 MuJoCo 测试，尚未通过实机验收。** 首次接管只观察站立，不推杆。**旧版用户应在新目录重新构建并完成预检。** 控制与反馈补偿依赖配套 C++ 程序，单独复制同一份 22000 步 ONNX 不会更新控制。
+| 本轮选择 | 进入固定站姿 | 选择行走策略 | 终端 C 应看到 | 摇杆功能 |
+|---|---|---|---|---|
+| `loco` 原行走 | A + LT | **A + RB** | `mode=loco`、`shadow=false` | 左杆前后及横移，右杆水平转向 |
+| `stick22000` SuperMimic | A + LT | **RB + X** | `mode=danc`、`danc_shadow=false` | 左杆前推直走，回中收步，停稳后可再推 |
+
+**换策略需结束本轮、确认失能、重新建目录，再选另一套。** [单策略启动器](tools/one_policy.sh)给本轮分配独立手柄话题，在原手柄消息发布前过滤组合键。按另一套行走键不会换策略，也不会让机器人停步。两套策略都保留 A + LB 进入弱支撑 `passive`。它不能代替硬件急停。
+
+> **新入口尚未做运行验收。** 下面的仿真结果只覆盖原 22000 版。先断开电机动力完成离线检查和按键验证。肩关节锁住、反馈丢失或 MIT 量程不一致时，两套策略都不要使能。第 3、4 节仅供排除问题并完成验证后现场使用。
+
+两套策略沿用各自的 C++ 配置和模型。部署用的 ONNX、22000 权重分卷、2300 帧参考和配套控制配置均在仓库内。首次使用或更新版本时，用新目录构建并检查。单独复制 ONNX 不会更新控制与反馈补偿。
 
 ## 现场顺序速查
 
@@ -12,12 +21,12 @@
 |---|---|---|---|
 | [1 初次安装](#install) | 克隆、编译、离线自测 | — | — |
 | [2 每轮准备](#inputs) | 建本轮目录，单独开手柄 | 单独开 IMU | 检查输入。通过后 A、B 停掉单独节点 |
-| [3 启动前](#live) | 核对网桥，**停在 LIVE-22000 提示** | 开始录制，等 `Recording...` | 开始监视，等待状态 |
-| [4 现场接管](#gamepad) | 经现场确认后才使能，按手柄操作 | 确认 8 个订阅，保持录制 | 看 `passive → fixed → danc` 和故障 |
+| [3 启动前](#live) | 核对网桥，**选定一套，停在对应确认提示** | 开始录制，等 `Recording...` | 开始监视，等待状态 |
+| [4 现场接管](#gamepad) | 经现场确认后才使能，按手柄操作 | 确认 8 个订阅，保持录制 | 核对 `passive → fixed → loco` 或 `danc`，监视故障 |
 | [5 正常收尾](#finish) | 先支撑、退出控制、核实失能 | **最后**按一次 Ctrl+C，自动提取 | 在 A 安全退出后停止监视 |
 | [6 查数据](#data) | — | 查看切换前后各 2 秒，保存原包 | — |
 
-**只用 [22000 步启动器](tools/stick_22000.sh) 控制实机。** 禁止与其他控制器同时接管。出现倾倒、持续振荡或反馈异常，立即按现场急停和防跌规程中止。不要徒手接机器人，也不要为了录满两秒推迟急停。
+**以下流程只用单策略入口。** 原启动器和直接 ROS launch 没有这里的按键隔离。不要并行运行其他控制器、手柄节点或录包回放。出现倾倒、持续振荡或反馈异常，立即按现场急停和防跌规程中止。不要徒手接机器人，也不要为了录满两秒推迟急停。
 
 <a name="install"></a>
 
@@ -42,7 +51,7 @@ git clone https://github.com/Vicky-Yu007/jljwholebody-supermimic.git "$HOME/jlj-
 cd "$HOME/jlj-stick-22000" || exit
 git log -1 --oneline
 head -n 1 README.md
-ls tools/{stick_22000.sh,new_trial.sh,record_handoff.sh,handoff_qos.yaml,extract_handoff.py,test_extract_handoff.py} src/jljwholebody_deploy/config/deploy.stick_22000.yaml
+ls tools/{one_policy.sh,one_policy.py,one_policy_pad.py,stick_22000.sh,new_trial.sh,record_handoff.sh,handoff_qos.yaml,extract_handoff.py,test_extract_handoff.py} src/jljwholebody_deploy/config/deploy.stick_22000.yaml
 ```
 
 确认标题含「SuperMimic 手柄版 22000 步」，且列出的工具和配置都存在。记录上面的提交号，便于复现实验。以前克隆的目录不会随 GitHub 默认分支变化而自动更新。
@@ -87,25 +96,30 @@ source /opt/ros/humble/setup.bash
 /usr/bin/python3 tools/test_extract_handoff.py
 bash tools/build_stick.sh
 bash src/jljwholebody_bringup/scripts/build_cannelloni.sh
-bash tools/stick_22000.sh --check
-bash tools/stick_22000.sh --launch-check
+bash tools/one_policy.sh --check loco
+bash tools/one_policy.sh --check stick22000
 (cd offline/stick22000_fixed && python3 report_handoff.py && python3 report_stand30.py && python3 report_stand30.py --long-pause && python3 report_extra.py)
 )
 ```
 
 - 提取自测应显示 `Ran 4 tests` 和 `OK`，覆盖多次切换、无有效切换、窗口不完整和异常数据库。只使用临时模拟数据。
 - 构建应完成 5 个 ROS 包和 Cannelloni 网桥。若权重合并或校验失败，请重新用空目录克隆，勿混用旧文件。
-- `--check` 核对普通 CAN 和 CAN FD 收发、配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。预检会模拟故障退回 passive，也会故意等待约 15 秒以测试拒绝使能。只在离线自测中预期这些提示。
-- `--launch-check` 通过实际 ROS launch 加载节点。核对 `stick_22000`、`2300 frames at 50 Hz`、`shadow=true`、`hardware was not opened` 和进程正常退出。另一个 490 维 ONNX 属于保留的 loco。手柄策略为 930 维历史、680 维参考、29 维输出。
+- `--check loco` 核对[原配置](src/jljwholebody_deploy/config/deploy.yaml)和原生 ONNX 加载。确认 `input=490 output=29` 和 `hardware was not opened`。
+- `--check stick22000` 依次执行原 22000 预检和 launch 检查。预检核对普通 CAN 和 CAN FD 收发、配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。预检会模拟故障退回 passive，也会故意等待约 15 秒以测试拒绝使能。只在离线自测中预期这些提示。
+- 其中 `--launch-check` 通过实际 ROS launch 加载节点。核对 `stick_22000`、`2300 frames at 50 Hz`、`shadow=true`、`hardware was not opened` 和进程正常退出。另一个 490 维 ONNX 属于保留的 loco。手柄策略为 930 维历史、680 维参考、29 维输出。
 - 最后一行只复核仓库内的七份结果表，应为 44/44、44/44、18/18、33/33、3/3、15/15、1/1。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
+
+上述命令只核查已有程序、配置和模型。新入口的按键隔离还需在无动力环境下验证，包括两种正确组合键、另一套组合键、混按后逐个松开、过早按键和手柄断线。未验证前不要使用 `--live`。
 
 <a name="inputs"></a>
 
 ## 2. 每轮都做 · 断开电机动力，依次检查 A、B、C
 
 1. 确保机器人有独立防跌支撑、硬件急停和现场监护。先断开电机动力，按实验室流程验证急停。确认没有旧 deploy、真实 bringup、ros2_control 或其他进程占用总线、手柄和 IMU。
-2. 按[电机配置](src/jljwholebody_deploy/config/motors_22000.yaml)逐轴核对型号、CAN 通道、ID、方向、零位和固件 MIT 编码范围。尤其确认四个 4340 踝电机的配置为速度 ±10 rad/s、力矩 ±40 N·m，腰部并联电机 MIT 力矩为 ±30 N·m。**额定或峰值力矩不能证明固件编码量程相同。** 量程不符会改变指令和反馈，未核实时不要使能。
+2. 按本轮选择的 [loco 电机配置](src/jljwholebody_hardware/config/dm_motor_whole_body.yaml)或 [22000 电机配置](src/jljwholebody_deploy/config/motors_22000.yaml)逐轴核对型号、CAN 通道、ID、方向、零位和固件 MIT 编码范围。对 22000 版，确认四个 4340 踝电机的配置为速度 ±10 rad/s、力矩 ±40 N·m，腰部并联电机 MIT 力矩为 ±30 N·m。**额定或峰值力矩不能证明固件编码量程相同。** 量程不符会改变指令和反馈，未核实时不要使能。
 3. 在水平地面确认两脚贴地、机身水平、IMU 安装方向、角速度单位（rad/s）和轴符号。用 `ls -l /dev/input/by-id/*event-joystick` 和 `ls -l /dev/serial/by-id/` 核对设备身份和权限。`/dev/dm_imu` 是实验室别名，[示例 udev 规则](src/dm_imu/config/99-dm-imu.rules)只匹配特定序列号，构建不会自动安装。若无此别名，在创建试验目录时填写已核实的串口路径。驱动启动时会向该串口发送配置指令。
+
+**肩部 yaw 须单独核对。** [底层 4340P 的 MIT 默认速度编码](src/jljwholebody_hardware/include/jljwholebody_hardware/dm_motor_types.hpp)为 ±10 rad/s。若上位机读到 `VMAX=20`，先核实固件和实际编解码范围。YAML 中 `max_output_speed: 20` 不能证明协议量程一致。不要靠切换策略或屏蔽反馈绕过问题。
 
 ### 2.1 A · 识别设备并创建本轮目录
 
@@ -222,26 +236,29 @@ set -o pipefail
 ) 2>&1 | tee "$R/bridge.log"
 ```
 
-确认四路均为 `vcan`、标志含 `UP`、MTU 为 72，四个网桥进程存活，`vcan0` 到 `vcan3` 的 PID 依次对应本机 UDP 14000 到 14003，远端 IP 和端口正确。**启动器只自动检查接口是否为 UP，网桥打印启动成功也不能证明电机通信正常。** 任一路不符都不要使能。
+确认四路均为 `vcan`、标志含 `UP`、MTU 为 72，四个网桥进程存活，`vcan0` 到 `vcan3` 的 PID 依次对应本机 UDP 14000 到 14003，远端 IP 和端口正确。**新入口检查接口 UP 和 MTU，网桥进程存活不能证明电机通信正常。** 任一路不符都不要使能。
 
 ### 3.2 A · 运行启动器，先停在确认提示
 
-核对总线、动力、防跌保护、独立急停与现场监护，清空可能跌倒的区域。以下命令先复跑两项离线检查，**看到 `Type LIVE-22000` 时不要输入，保持 A 在前台，转到 B。**
+仅在完成上述验证、29 轴反馈稳定、配置与硬件一致且现场负责人允许后执行。核对防跌、硬急停与监护，清空活动区域。运行后按提示输入 `loco` 或 `stick22000`，不要同时开两个窗口启动。**看到 `LIVE-LOCO` 或 `LIVE-22000` 确认提示时先不要输入，保持 A 在前台，转到 B。** 如果选错，取消并新建一轮。
 
 ```bash
 source "$HOME/jlj-tests/current.bash" || exit
 set -o pipefail
-bash tools/stick_22000.sh --live "$JOY" "$IMU" 2>&1 | tee -i "$R/live.log"
+read -r -p '本轮策略（loco 或 stick22000）> ' POLICY
+bash tools/one_policy.sh --live "$POLICY" "$JOY" "$IMU" "$R" 2>&1 | tee -i "$R/live.log"
 ```
 
 ### 3.3 B · 先开始全程录包
 
 ```bash
 source "$HOME/jlj-tests/current.bash" || exit
+test -s "$R/selected_joy_topic" || { echo '先等 A 显示确认提示'; exit 1; }
+cat "$R/selected_joy_topic"
 bash tools/record_handoff.sh "$R"
 ```
 
-看到 `Recording...` 后保持运行，勿按空格暂停。此时正式节点尚未启动，尚未订满话题正常。若启动失败，**不要在 A 确认**。[录制器](tools/record_handoff.sh) 使用[匹配 IMU 和模式的 QoS](tools/handoff_qos.yaml)，拒绝覆盖已有录包。手柄十字键和状态中的 `recording=off` 只涉及旧版内置录制器，外部录包以 B 为准。
+确认显示的话题和策略与 A 相同，看到 `Recording...` 后保持运行，勿按空格暂停。此时正式节点尚未启动，尚未订满话题正常。若启动失败，**不要在 A 确认**。[录制器](tools/record_handoff.sh) 使用[匹配 IMU 和模式的 QoS](tools/handoff_qos.yaml)，拒绝覆盖已有录包。手柄十字键和状态中的 `recording=off` 只涉及旧版内置录制器，外部录包以 B 为准。
 
 ### 3.4 C · 监视状态并保留完整日志
 
@@ -254,24 +271,37 @@ PYTHONUNBUFFERED=1 ros2 topic echo /deploy/status std_msgs/msg/String --full-len
 
 ### 3.5 回到 A · 仅在现场保护就绪后确认
 
-核对三个终端打印的本轮目录完全一致。确认 B 正在录制、C 正在等待，所有按键松开、左杆回中、机身水平静止，支撑机构能承重。**只有现场负责人同意后**，在 A 的提示处手动输入 `LIVE-22000` 并回车。**此后程序会尝试使能电机，初始 passive 支撑弱。** 启动器自行启动手柄和 IMU，勿另开同名节点。
+核对三个终端打印的本轮目录完全一致。确认 B 正在录制、C 正在等待，所有按键松开、左杆回中、机身水平静止，支撑机构能承重。**只有现场负责人同意后**，在 A 的提示处按所选策略手动确认。原行走输入 `LIVE-LOCO`，SuperMimic 输入 `LIVE-22000`。**此后程序会尝试使能电机，初始 passive 支撑弱。** 启动器自行启动手柄和 IMU，勿另开同名节点。
 
-CAN 预热后程序最多等待 15 秒，要求连续 0.5 秒输入有效、倾角约 5° 以内、角速度不超过 0.25 rad/s。逐轴使能时复核输入，异常中止并尝试失能。只有本次运行打开手柄策略输出，loco 仍为 shadow。
+两种选择都先运行同一个 `stick_inputs_only` 输入检查。它退出后才启动所选配置的控制节点。看到探测节点正常退出并不代表整个程序已结束。
+
+- **loco** 使用原 `deploy.yaml` 和原电机表，控制节点启动即按原流程尝试使能。没有 22000 版的逐轴输入复核。
+- **stick22000** 保留 CAN 预热和逐轴输入复核。最多等待 15 秒，要求连续 0.5 秒输入有效、倾角约 5° 以内、角速度不超过 0.25 rad/s。异常中止并尝试失能。此配置中 loco 保持 shadow。
 
 操作手柄前逐项确认，任何一项异常都先按现场流程安全中止。
 
-- **B** 出现 `All requested topics are subscribed` 或逐个确认 `Subscribed to topic` 已覆盖全部 8 个话题（`/joy`、`/imu/data`、`/imu/status`、`/deploy/joint_states`、`/deploy/mode`、`/deploy/status`、`/deploy/errors`、`/rosout`）。
+- **B** 出现 `All requested topics are subscribed` 或逐个确认 `Subscribed to topic` 已覆盖全部 8 个话题（`selected_joy_topic` 中的手柄话题、`/imu/data`、`/imu/status`、`/deploy/joint_states`、`/deploy/mode`、`/deploy/status`、`/deploy/errors`、`/rosout`）。
 - **C** 持续收到 `mode=passive`、`faults=0`，手柄、IMU 和电机反馈正常且持续更新。发现 `stale`、`motor startup blocked` 或异常摆动，不要反复尝试使能。
 
 <a name="gamepad"></a>
 
-## 4. 从 fixed 切到 SuperMimic，用手柄走、停、再走
+## 4. 只执行本轮所选策略的操作
+
+先回中，按 **A + LT**，随后全部松开。看到 `mode=fixed` 后至少等 **5 秒**，确认身体静止、双脚着地、两杆回中、状态持续更新且无故障。第一次只观察接管，尤其注意前 2 秒，不推杆。
+
+[按键过滤](tools/one_policy_pad.py)只在收到 `fixed` 模式及近期正常状态后放行本轮组合键。按错行走组合键、同时按 A 和 X 或过早请求行走时，请完全松开 A、X、LB、RB、LT，回中后重新操作。A + LT、A + LB 仍由原程序处理，不要混按。手柄过滤不会拦截摇杆本身，程序不支持在行走中直接换策略。
+
+### 4.1 只选了 loco 时
+
+按 **A + RB** 并松开。核对 `mode=loco`、`shadow=false` 和 `faults=0`，确认站姿和反馈正常。左杆控制前后及横移，右杆水平控制转向。双杆回中请求零速度。此模式没有 SuperMimic 的 `stick_phase`，不使用 RB + X。结束时直接看[第 5 节](#finish)。
+
+### 4.2 只选了 stick22000 时
 
 **保留 22000 步原权重和按键。** 这版在固定站姿过渡时用俯仰角速度减晃，接管时让策略更早参与平衡。行走中用接管时的朝向做小幅航向修正。它不测量实机的平面位置，仍可能向一侧走偏。
 
-**两段等待分别计时。** 进入 `fixed` 后先等站姿过渡结束，按 RB + X 成功切换后还要等策略就绪。
+**下表从进入固定站姿开始，已经在 fixed 时无需重复按 A + LT。两段等待分别计时。** 进入 `fixed` 后先等站姿过渡结束，按 RB + X 成功切换后还要等策略就绪。
 
-本版 SuperMimic 的模式名是 **`danc`**。在 `/deploy/status` 里确认 `mode=danc` 和 `danc_shadow=false`，同一行的 `shadow=true` 属于旧 loco。**不要用 A + RB 切换**，那会进入旧 loco，在本配置下支撑会减弱。每次只按一组组合键，用完全部松开。
+本版 SuperMimic 的模式名是 **`danc`**。在 `/deploy/status` 里确认 `mode=danc` 和 `danc_shadow=false`，同一行的 `shadow=true` 属于旧 loco。本轮 A + RB 被过滤。每次只按一组组合键，用完全部松开。
 
 | 操作 | 预期状态和继续条件 |
 |---|---|
@@ -318,18 +348,19 @@ CAN 预热后程序最多等待 15 秒，要求连续 0.5 秒输入有效、倾�
 
 ## 6. B · 核对每次切换前后各两秒
 
-本轮目录为 `$HOME/jlj-tests/22000_日期_时间_随机后缀`，在当前终端可用 `echo "$R"` 查看。成功封包后查看以下文件。
+两套策略都沿用目录名 `$HOME/jlj-tests/22000_日期_时间_随机后缀`，以本轮配置和话题判断所选策略，在当前终端可用 `echo "$R"` 查看。成功封包后查看以下文件。
 
 | 位置（相对本轮目录） | 用途 |
 |---|---|
 | `bag/`、`bag-info.txt`、`recorder.log` | 原始 SQLite3 录包、各话题计数、录制过程。没有故障时 `/deploy/errors` 可以为 0 |
 | `live.log`、`status.log`、`bridge.log` | 启动与模式变化、完整状态和网桥配置 |
-| `commit.txt`、`git-status.txt`、两份 YAML | 本轮代码版本和配置快照 |
+| `commit.txt`、`git-status.txt` | 本轮代码版本和工作区状态 |
+| `selected_deploy.yaml`、`selected_motors.yaml`、`selected_joy_topic` | 本轮选用的配置、电机表和手柄话题。建目录时另存的 22000 文件不代表本轮选择 |
 | `handoff_*/all_events.csv` | 全程模式、控制状态、错误、IMU 状态与 ROS 日志。切换被拒绝时优先看这里和 `live.log` |
 | `handoff_*/switch_01/summary.txt` | 第一次有效切换的零点、覆盖范围、各流帧数与最大间隔。后续切换顺序编号 |
 | 同目录的 `imu.csv`、`joints.csv`、`joy.csv`、`events.csv` | 姿态与角速度、29 轴逻辑反馈、摇杆与按键、模式和故障事件 |
 
-零点取 `/deploy/mode` 相邻的 `fixed → danc` 中 `danc` 的**录包接收时间**。仅按 RB + X 或出现日志均不计作切换。`dt_s` 从 −2 到 +2 秒，负数在切换前。`bag_ns` 为接收时间，`source_ns` 仅保留消息自带时间戳。模式消息无源时间，无法据此确定第一帧电机指令的硬件时刻。
+零点取 `/deploy/mode` 相邻的 `fixed → loco` 或 `fixed → danc` 中目标模式的**录包接收时间**。仅按键或出现日志均不计作切换。手柄表记录经过过滤、交给控制节点的消息，原始物理按键可能不同。旧版 `/joy` 包仍按 `danc` 提取。`dt_s` 从 −2 到 +2 秒，负数在切换前。`bag_ns` 为接收时间，`source_ns` 仅保留消息自带时间戳。模式消息无源时间，无法据此确定第一帧电机指令的硬件时刻。
 
 关节反馈约 100 Hz，`effort` 为逻辑关节力矩。`/deploy/status` 约 1 Hz，可能漏掉短状态。当前话题不提供逐帧策略目标、原始并联电机指令、端到端反馈延迟或世界坐标位移。建议在安全区固定侧面相机，让双脚和躯干入镜。
 
@@ -358,7 +389,7 @@ source /opt/ros/humble/setup.bash
 
 ## 7. 其他故障定位
 
-专用入口为 [stick_22000.sh](tools/stick_22000.sh)，无参数默认只做检查。它使用[独立 YAML](src/jljwholebody_deploy/config/deploy.stick_22000.yaml)、[策略目录](src/jljwholebody_deploy/config/policies/supermimic/stick_22000)及原 loco 站姿坐标。不要手改 shadow、力矩范围或禁用补偿。模型与反馈控制互相配套。配置或代码有改动须重建、重跑验收。
+两套策略的按键隔离只在 [one_policy.sh](tools/one_policy.sh) 中生效。原 [stick_22000.sh](tools/stick_22000.sh) 保留供预检使用，下列 `STICK_*` 诊断针对 22000 版。该版使用[独立 YAML](src/jljwholebody_deploy/config/deploy.stick_22000.yaml)、[策略目录](src/jljwholebody_deploy/config/policies/supermimic/stick_22000)及原 loco 站姿坐标。不要手改 shadow、力矩范围或禁用补偿。模型与反馈控制互相配套。配置或代码有改动须重建、重跑验收。
 
 - `Wrong overlay` 时换新终端，退出 Conda 并重建本仓库。不能复用旧的 build/install。
 - `motor startup blocked` 时核对重复发布者、手柄回中、时间戳、IMU 方向及输入频率。运行期间注意 `/deploy/errors` 和 `~/.jljwholebody/deploy_errors.log`。
@@ -392,7 +423,7 @@ export ROS_LOCALHOST_ONLY=1
 /usr/bin/python3 -B tools/diagnose_startup_timing.py
 ```
 
-可选用已结束的 SQLite 录包复测。在上述 Python 命令后追加 `--bag-db 文件.db3 --start-ns 起始时间戳`。选一段手柄回中、IMU 稳定的 5 秒窗口，用录包接收时间的纳秒整数指定起点。脚本只读取该窗口的 `/joy` 和 `/imu/data`，整体平移时间戳后在随机测试话题上重放，不向原话题发布。
+可选用已结束的 SQLite 录包复测。在上述 Python 命令后追加 `--bag-db 文件.db3 --start-ns 起始时间戳`。选一段手柄回中、IMU 稳定的 5 秒窗口，用录包接收时间的纳秒整数指定起点。脚本只读取该窗口的本轮手柄话题（兼容旧 `/joy`）和 `/imu/data`，整体平移时间戳后在随机测试话题上重放，不向原话题发布。
 
 每组测三次。0 ms、实测最大等待向上取整和 10 ms 组应通过 29 轴及末尾复核。99 ms 组模拟旧阻塞，可能出现 `STICK_ABORT reason=joy_source_age_ms=...`。这里的 `drive=0` 表示模拟，结果随主机调度变化。通过仅说明本次输入时序检查通过，无法确认真机 CAN 回包、失能状态或是否可以上机。
 

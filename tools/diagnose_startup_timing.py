@@ -67,13 +67,17 @@ def load_samples(db, start):
     if wal.exists() and wal.stat().st_size:
         raise ValueError('Use a finalized recording with no pending WAL entries')
     with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+        from extract_handoff import bag_inputs
+        joy_topic, _ = bag_inputs(conn, db.resolve().parent.parent)
         for stamp, topic, payload in conn.execute(
             """SELECT m.timestamp, t.name, m.data FROM messages m JOIN topics t ON m.topic_id=t.id
-               WHERE ((t.name='/joy' AND t.type='sensor_msgs/msg/Joy') OR
+               WHERE ((t.name=? AND t.type='sensor_msgs/msg/Joy') OR
                       (t.name='/imu/data' AND t.type='sensor_msgs/msg/Imu'))
                  AND m.timestamp>=? AND m.timestamp<? ORDER BY m.timestamp""",
-            (start, start + 5_000_000_000),
+            (joy_topic, start, start + 5_000_000_000),
         ):
+            if topic == joy_topic:
+                topic = '/joy'
             msg = deserialize_message(payload, types[topic])
             header_ns = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
             samples.append((stamp - start, topic, msg, header_ns - start))
