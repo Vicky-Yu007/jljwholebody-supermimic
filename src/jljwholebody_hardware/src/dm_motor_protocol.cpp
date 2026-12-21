@@ -280,7 +280,20 @@ CanFrame build_store_parameters_frame(const MotorConfig & config)
 
 std::optional<MotorState> decode_feedback_frame(const CanFrame & frame, const MotorConfig & config)
 {
-  if (frame.arbitration_id != config.master_id || frame.size < 7U) {
+  if (frame.is_extended_id || frame.arbitration_id != config.master_id ||
+    frame.size < 7U || frame.size > 8U)
+  {
+    return std::nullopt;
+  }
+
+  // A register response (even a truncated one) can resemble disabled feedback.
+  // Apply the same checks for single-axis waits, batch commands and polling.
+  const uint32_t reply_id = frame.data[0] | (uint32_t{frame.data[1]} << 8U);
+  const auto opcode = frame.data[2];
+  if (reply_id == config.can_id &&
+    (opcode == kRegisterReadOpcode || opcode == kRegisterWriteOpcode ||
+    opcode == kStoreParametersOpcode))
+  {
     return std::nullopt;
   }
 
@@ -330,7 +343,7 @@ std::optional<RegisterReply> decode_register_reply(
   const uint8_t expected_opcode,
   const uint8_t expected_register_id)
 {
-  if (frame.arbitration_id != config.master_id || frame.size < 8U) {
+  if (frame.is_extended_id || frame.arbitration_id != config.master_id || frame.size != 8U) {
     return std::nullopt;
   }
 
@@ -357,7 +370,9 @@ std::optional<RegisterReply> decode_register_reply(
 
 bool is_store_parameters_reply(const CanFrame & frame, const MotorConfig & config)
 {
-  if (frame.arbitration_id != config.master_id || frame.size < 4U) {
+  if (frame.is_extended_id || frame.arbitration_id != config.master_id ||
+    frame.size < 4U || frame.size > 8U)
+  {
     return false;
   }
 

@@ -95,7 +95,7 @@ bash tools/stick_22000.sh --launch-check
 
 - 提取自测应显示 `Ran 4 tests` 和 `OK`，覆盖多次切换、无有效切换、窗口不完整和异常数据库。只使用临时模拟数据。
 - 构建应完成 5 个 ROS 包和 Cannelloni 网桥。若权重合并或校验失败，请重新用空目录克隆，勿混用旧文件。
-- `--check` 核对配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。预检会模拟故障退回 passive，也会故意等待约 15 秒以测试拒绝使能。只在离线自测中预期这些提示。
+- `--check` 核对普通 CAN 和 CAN FD 收发、配置、29 轴映射、并联反馈、手柄输入、接管补偿、再次起停和异常处理。末尾应见 `PASS stick 22000 offline preflight`。预检会模拟故障退回 passive，也会故意等待约 15 秒以测试拒绝使能。只在离线自测中预期这些提示。
 - `--launch-check` 通过实际 ROS launch 加载节点。核对 `stick_22000`、`2300 frames at 50 Hz`、`shadow=true`、`hardware was not opened` 和进程正常退出。另一个 490 维 ONNX 属于保留的 loco。手柄策略为 930 维历史、680 维参考、29 维输出。
 - 最后一行只复核仓库内的七份结果表，应为 44/44、44/44、18/18、33/33、3/3、15/15、1/1。[重新计算闭环仿真](offline/stick22000_fixed/README.md)另需实验室的模型和初态。任何失败都先保留 `log/preflight.*`、`log/stick-launch.*` 和提交号，不要带故障试机。
 
@@ -395,3 +395,16 @@ export ROS_LOCALHOST_ONLY=1
 可选用已结束的 SQLite 录包复测。在上述 Python 命令后追加 `--bag-db 文件.db3 --start-ns 起始时间戳`。选一段手柄回中、IMU 稳定的 5 秒窗口，用录包接收时间的纳秒整数指定起点。脚本只读取该窗口的 `/joy` 和 `/imu/data`，整体平移时间戳后在随机测试话题上重放，不向原话题发布。
 
 每组测三次。0 ms、实测最大等待向上取整和 10 ms 组应通过 29 轴及末尾复核。99 ms 组模拟旧阻塞，可能出现 `STICK_ABORT reason=joy_source_age_ms=...`。这里的 `drive=0` 表示模拟，结果随主机调度变化。通过仅说明本次输入时序检查通过，无法确认真机 CAN 回包、失能状态或是否可以上机。
+
+### 7.3 普通 CAN 和 CAN FD 的离线检查
+
+在仓库根目录运行以下命令。测试使用进程内的 Unix 套接字对，不连接网桥，不启动 ROS 节点。
+
+```bash
+source /opt/ros/humble/setup.bash
+/usr/bin/python3 -B tools/diagnose_startup_timing.py --driver-only
+```
+
+看到 `PASS isolated CAN driver tests` 表示模拟收发、帧格式、配置优先级和超时检查通过。驱动按单台电机、所在接口、全局默认值的顺序读取 `use_can_fd` 和 `bitrate_switch`。普通 CAN 最多 8 字节，不启用 BRS。CAN FD 最多 64 字节，按配置选择是否切换数据段速率。两种回包都按实际帧格式解析。控制命令只按选定格式发送一次，超时后不会换格式重发。
+
+22000 版[发布配置](src/jljwholebody_deploy/config/motors_22000.yaml)仍为四路 CAN FD + BRS。左右肩 yaw 各自位于 `vcan0` 和 `vcan1`，电机 ID 均为 `0x03`，预期反馈 ID 均为 `0x13`。读寄存器时，请求仲裁 ID 为 `0x7FF`，目标地址在数据区。核对回包时必须同时匹配通道、仲裁 ID 和数据内容。其他通道出现 `0x13` 不能代替肩部反馈。若网卡入站抓包已缺少对应回包，需继续核对网桥各通道接收规则、实际总线和电机参数。缺少任何一轴的有效反馈时请停止启动，勿绕过保护或复用旧帧。

@@ -26,13 +26,27 @@ def driver_benchmark():
     """Link only the tested sources and replace all CAN endpoints with socket pairs."""
     hw = root / 'src/jljwholebody_hardware'
     binary = directory / 'test_motor_wait'
+    fixture = directory / 'can_formats.yaml'
+    fixture.write_text("""defaults: {use_can_fd: false, bitrate_switch: false, model: 4340P}
+interfaces:
+- {name: mock0}
+- {name: mock1, use_can_fd: true}
+- {name: mock2, bitrate_switch: true}
+- {name: mock3, use_can_fd: true, bitrate_switch: true}
+motors:
+- {name: classic, interface: mock0, can_id: 3, master_id: 19}
+- {name: fd, interface: mock1, can_id: 3, master_id: 19, model: '4340'}
+- {name: brs, interface: mock2, can_id: 3, master_id: 19, use_can_fd: true}
+- {name: override, interface: mock3, can_id: 3, master_id: 19, use_can_fd: false}
+""")
     subprocess.run([
         'g++', '-std=c++17', '-O2', '-pthread', '-I', hw / 'include',
         root / 'tools/test_motor_wait.cpp', hw / 'src/socketcan_transport.cpp',
         hw / 'src/dm_motor_driver.cpp', hw / 'src/dm_motor_protocol.cpp',
+        hw / 'src/dm_motor_manager.cpp', '-lyaml-cpp',
         '-Wl,--wrap=socket,--wrap=setsockopt,--wrap=bind,--wrap=ioctl', '-o', binary,
     ], check=True)
-    subprocess.run([binary], check=True, timeout=10)
+    subprocess.run([binary, '--fixture', fixture], check=True, timeout=10)
     raw = subprocess.check_output([binary, '--benchmark'], text=True, timeout=10)
     (directory / 'waits_ms.txt').write_text(raw)
     waits = list(map(float, raw.split()))
@@ -136,16 +150,23 @@ def run(src, pad, imu, delay, trial, samples):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--driver-only', action='store_true',
+                        help='Test CAN framing and driver waits without starting ROS nodes')
     parser.add_argument('--bag-db', type=pathlib.Path, help='Optional local ROS 2 SQLite .db3')
     parser.add_argument('--start-ns', type=int, help='Beginning of a neutral recording window in ns')
     args = parser.parse_args()
     if (args.bag_db is None) != (args.start_ns is None):
         parser.error('Supply --bag-db and --start-ns together')
+    if args.driver_only and args.bag_db:
+        parser.error('--driver-only does not use ROS bags')
     os.environ['ROS_LOCALHOST_ONLY'] = '1'
     directory.mkdir(mode=0o700, parents=True)
     print('Logs:', directory, flush=True)
     samples = load_samples(args.bag_db, args.start_ns) if args.bag_db else None
     measured = driver_benchmark()
+    if args.driver_only:
+        print('PASS isolated CAN driver tests. No hardware or ROS nodes opened.')
+        return
     rclpy.init(args=[])
     src = rclpy.create_node(prefix)
     failures = []

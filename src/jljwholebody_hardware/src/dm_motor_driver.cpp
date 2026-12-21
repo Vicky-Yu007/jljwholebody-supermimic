@@ -228,19 +228,6 @@ std::optional<MotorState> DmMotorDriver::receive_feedback(
 {
   std::optional<MotorState> state;
   transport_->receive_matching(request, timeout, [&](const CanFrame & frame) {
-      if (frame.is_extended_id || frame.size < 7U || frame.size > 8U) {
-        return false;
-      }
-      // Register responses share the master ID and can resemble disabled feedback.
-      // Check the header even if the register payload itself is truncated.
-      const uint32_t register_id = frame.data[0] | (uint32_t{frame.data[1]} << 8U);
-      const auto opcode = frame.data[2];
-      if (register_id == config_.can_id &&
-        (opcode == protocol::kRegisterReadOpcode || opcode == protocol::kRegisterWriteOpcode ||
-        opcode == protocol::kStoreParametersOpcode))
-      {
-        return false;
-      }
       // Stop on the FIRST matching state, including faults and unexpected status.
       state = protocol::decode_feedback_frame(frame, config_);
       return state.has_value();

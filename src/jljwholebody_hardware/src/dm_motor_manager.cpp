@@ -273,8 +273,8 @@ void MotorManager::load_config(const std::string & path)
     for (const auto & entry : root["interfaces"]) {
       const auto interface_name = read_required_string(entry, "name");
       interface_options_[interface_name] = InterfaceOptions {
-        read_optional_value<bool>(entry, "use_can_fd", true),
-        read_optional_value<bool>(entry, "bitrate_switch", true)
+        read_optional_value<bool>(entry, "use_can_fd", defaults.use_can_fd),
+        read_optional_value<bool>(entry, "bitrate_switch", defaults.bitrate_switch)
       };
     }
   }

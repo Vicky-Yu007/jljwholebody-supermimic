@@ -92,19 +92,29 @@ void SocketCanTransport::send(const CanFrame & frame)
 
 void SocketCanTransport::send_unlocked(const CanFrame & frame) const
 {
-  struct canfd_frame native {};
-  native.can_id = frame.is_extended_id ? (frame.arbitration_id | CAN_EFF_FLAG) : frame.arbitration_id;
-  if (frame.bitrate_switch) {
-    native.flags |= CANFD_BRS;
+  if (frame.arbitration_id > (frame.is_extended_id ? CAN_EFF_MASK : CAN_SFF_MASK)) {
+    throw std::invalid_argument("CAN ID out of range on " + interface_name_);
+  }
+  if (frame.size > (frame.is_fd ? CANFD_MAX_DLEN : CAN_MAX_DLEN)) {
+    throw std::invalid_argument("CAN payload too long for selected format on " + interface_name_);
   }
 
+  // SocketCAN distinguishes classic and FD by write size, even for identical
+  // 8-byte payloads. Both structs share the ID, length and data offsets.
+  struct canfd_frame native {};
+  native.can_id = frame.is_extended_id ? (frame.arbitration_id | CAN_EFF_FLAG) : frame.arbitration_id;
+  if (frame.is_fd && frame.bitrate_switch) {
+    native.flags = CANFD_BRS;
+  }
   native.len = static_cast<__u8>(frame.size);
-  std::copy(frame.data.begin(), frame.data.begin() + frame.size, native.data);
+  std::copy_n(frame.data.begin(), frame.size, native.data);
 
-  const auto written = ::write(socket_fd_, &native, sizeof(native));
-  if (written != static_cast<ssize_t>(sizeof(native))) {
+  const size_t mtu = frame.is_fd ? CANFD_MTU : CAN_MTU;
+  const auto written = ::write(socket_fd_, &native, mtu);
+  if (written != static_cast<ssize_t>(mtu)) {
+    const auto reason = written < 0 ? std::strerror(errno) : "short write";
     throw std::runtime_error(
-            "Failed to send CAN frame on " + interface_name_ + ": " + std::strerror(errno));
+            "Failed to send CAN frame on " + interface_name_ + ": " + reason);
   }
 }
 
@@ -260,7 +270,7 @@ CanFrame SocketCanTransport::read_frame_unlocked(
   frame.arbitration_id = native.can_id & CAN_EFF_MASK;
   frame.is_extended_id = (native.can_id & CAN_EFF_FLAG) != 0;
   frame.is_fd = bytes_read == static_cast<ssize_t>(sizeof(struct canfd_frame));
-  frame.bitrate_switch = (native.flags & CANFD_BRS) != 0;
+  frame.bitrate_switch = frame.is_fd && (native.flags & CANFD_BRS) != 0;
   frame.size = native.len;
   std::copy(native.data, native.data + native.len, frame.data.begin());
   return frame;
