@@ -1,7 +1,9 @@
 #ifndef JLJWHOLEBODY_HARDWARE__DM_MOTOR_MANAGER_HPP_
 #define JLJWHOLEBODY_HARDWARE__DM_MOTOR_MANAGER_HPP_
 
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -56,6 +58,13 @@ public:
   std::vector<MotorState> snapshot_states() const;
   bool poll_once(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
 
+  // Opt in once before polling. Other controllers do not allocate or update counters.
+  void enable_feedback_diagnostics();
+
+  // Fault path only, on the same thread as poll_once. Counts frames delivered
+  // to this manager, not driver startup queries or packets on the physical bus.
+  std::string feedback_diagnostics(const std::string & name) const;
+
 private:
   MotorManager() = default;
   struct InterfaceOptions
@@ -70,6 +79,20 @@ private:
     MotorState state;
   };
 
+  struct FeedbackCounts
+  {
+    uint64_t seen = 0, accepted = 0, bus_at_last_accept = 0;
+    // Reset on any decoded status, including disabled and fault statuses.
+    uint64_t length = 0, extended = 0, low_id = 0, register_like = 0, other = 0;
+    const char * last_reject = "none";
+  };
+  struct BusCounts
+  {
+    uint64_t accepted = 0;
+    std::array<FeedbackCounts, 16> by_id {};
+    void observe(const CanFrame & frame, bool decoded);
+  };
+
   void load_config(const std::string & path);
   void validate_config() const;
   void open_transports();
@@ -77,6 +100,9 @@ private:
   DmMotorDriver * find_driver(const std::string & name);
   const DmMotorDriver * find_driver(const std::string & name) const;
   std::optional<FeedbackMatch> handle_feedback_frame(
+    const std::string & interface_name,
+    const CanFrame & frame);
+  std::optional<FeedbackMatch> match_feedback_frame(
     const std::string & interface_name,
     const CanFrame & frame);
   std::string route_key(const std::string & interface_name, uint8_t nibble) const;
@@ -98,6 +124,7 @@ private:
   std::unordered_map<std::string, std::shared_ptr<SocketCanTransport>> transports_;
   std::unordered_map<std::string, std::unique_ptr<DmMotorDriver>> drivers_;
   std::unordered_map<std::string, DmMotorDriver *> feedback_routes_;
+  std::unordered_map<std::string, BusCounts> feedback_counts_;
 };
 
 }  // namespace jljwholebody_hardware::dm_motor

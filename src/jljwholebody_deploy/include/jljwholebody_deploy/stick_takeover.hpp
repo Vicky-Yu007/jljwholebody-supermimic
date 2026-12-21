@@ -21,11 +21,11 @@ inline double stick_support_weight(double elapsed) {
   return 1. - t*t*(3. - 2.*t);
 }
 
-// A heavily loaded ankle can exceed the capped position offset. Use a short
-// cross-fade of measured fixed torque and bounded PD torque for pitch alone.
-// The weight is continuous at the position-offset ceiling. No integration,
-// no torque addition, no new limits on the final policy. Never use this
-// correction as a substitute for valid status and current motor feedback.
+// A medium load can be lost after the first sample, even when the entire
+// position offset fits. Cross-fade measured load into pitch PD for 60 ms.
+// Keep at least 25% PD at moderate load; preserve the existing heavy-load
+// compensation for the residual beyond the capped position offset. No
+// additive torque, no change to eligibility, limits or the feedback timeout.
 struct StickAnkleTransfer {
   double held=0., fraction=0.;
   static StickAnkleTransfer capture(double effort, double velocity, double kp,
@@ -36,7 +36,11 @@ struct StickAnkleTransfer {
     if (predicted*held<=0.) return {};
     const double deficit=std::abs(held)-std::abs(predicted);
     const double f=std::clamp(deficit/(.1*limit),0.,1.);
-    return {held, f*f*(3.-2.*f)};
+    // Leave ordinary quiet standing loads (up to 20% of the joint cap)
+    // on the existing PD path. Fade in from 8 to 12 Nm on a 40 Nm ankle.
+    const double load=std::clamp((std::abs(held)-.20*limit)/(.10*limit),0.,1.);
+    const double moderate=.75*load*load*(3.-2.*load);
+    return {held, std::max(moderate, f*f*(3.-2.*f))};
   }
   double apply(double pd, double elapsed) const {
     if (!std::isfinite(pd) || !std::isfinite(elapsed) || elapsed<0.)

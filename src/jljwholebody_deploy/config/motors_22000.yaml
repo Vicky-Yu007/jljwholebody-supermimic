@@ -44,6 +44,19 @@ motors:
   can_id: 3
   master_id: 19
   model: 4340P
+  # Only these two DM-J4340P-2EC units were read on-site. MIT wire
+  # ranges are separate from the speed and torque safety limits below.
+  limits:
+    position_min: -12.5
+    position_max: 12.5
+    velocity_min: -20.0
+    velocity_max: 20.0
+    torque_min: -28.0
+    torque_max: 28.0
+    kp_min: 0.0
+    kp_max: 500.0
+    kd_min: 0.0
+    kd_max: 5.0
   notes: left_arm
   default_kp: 10.0
   default_kd: 1.0
@@ -148,6 +161,19 @@ motors:
   can_id: 3
   master_id: 19
   model: 4340P
+  # Only these two DM-J4340P-2EC units were read on-site. MIT wire
+  # ranges are separate from the speed and torque safety limits below.
+  limits:
+    position_min: -12.5
+    position_max: 12.5
+    velocity_min: -20.0
+    velocity_max: 20.0
+    torque_min: -28.0
+    torque_max: 28.0
+    kp_min: 0.0
+    kp_max: 500.0
+    kd_min: 0.0
+    kd_max: 5.0
   notes: right_arm
   default_kp: 10.0
   default_kd: 1.0

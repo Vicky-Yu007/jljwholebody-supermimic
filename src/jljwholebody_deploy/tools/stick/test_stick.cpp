@@ -77,10 +77,20 @@ static void check_takeover() {
     assert(transfer.apply(sign*16.8,.060)==sign*16.8);
     assert(std::abs(transfer.apply(-sign*10.,.030)-sign*8.)<1.e-9);
     auto regular=StickAnkleTransfer::capture(sign*12.,0.,120.,2.5,40.);
+    auto light=StickAnkleTransfer::capture(sign*8.,0.,120.,2.5,40.);
+    auto medium=StickAnkleTransfer::capture(sign*10.,0.,120.,2.5,40.);
+    assert(std::abs(medium.fraction-.375)<1.e-12);
+    assert(std::abs(regular.fraction-.75)<1.e-12);
+    assert(std::abs(regular.apply(-sign*4.,.020)-sign*(12.*5./9.-4.*4./9.))<1.e-9);
+    assert(regular.apply(-sign*4.,.060)==-sign*4.);
     auto extreme=StickAnkleTransfer::capture(sign*100.,0.,120.,2.5,40.);
     for (int i=0;i<=100;++i) {
       const double t=i*.001;
-      assert(std::abs(regular.apply(2.,t)-2.)<1.e-12);
+      assert(light.apply(2.,t)==2.);
+      // For a constant request, decay smoothly and finish exactly at PD.
+      const double mixed=sign*regular.apply(-sign*4.,t);
+      assert(mixed>=-4. && mixed<=8.);
+      if (i) assert(mixed<=sign*regular.apply(-sign*4.,(i-1)*.001)+1e-12);
       const double out=extreme.apply(sign*16.8,t);
       assert(sign*out>=16.8 && sign*out<=30.);
       if (i) assert(sign*out<=sign*extreme.apply(sign*16.8,(i-1)*.001));
@@ -295,6 +305,31 @@ int main(int argc,char **argv) {
   assert(v[12]==1. && v[15]==1. && v[13]==.65 && v[14]==.65);
   bool stale=false;
   try {feedback.correct(q.data(),v.data(),6,1.25);}
+  catch(const std::runtime_error &) {stale=true;}
+  assert(stale);
+  // Same history: each component must equal the uniform-age reference for
+  // that joint, and no other component can move from shoulder age alone.
+  using Feedback = jljwholebody_deploy::StickFeedback;
+  Feedback::Ticks ages{};
+  Feedback::Vector effort{};
+  for (unsigned j=0; j<29; ++j) effort[j]=.25*j-3.;
+  for (int i=0;i<8;++i) feedback.record(effort.data());
+  for (unsigned k=0;k<6;++k) {
+    Feedback ref=feedback, mixed=feedback;
+    Feedback::Vector qr{},vr{},qm{},vm{};
+    vr.fill(1.); vm=vr;
+    ages.fill(0);
+    ages[17]=k;
+    ref.correct(qr.data(),vr.data(),k,1.25);
+    mixed.correct(qm.data(),vm.data(),ages,1.25);
+    for (unsigned j=0;j<29;++j) {
+      assert(qm[j]==(j==17 ? qr[j] : 0.));
+      assert(vm[j]==(j==17 ? vr[j] : 1.));
+    }
+  }
+  ages[17]=6;
+  stale=false;
+  try {feedback.correct(q.data(),v.data(),ages,1.25);}
   catch(const std::runtime_error &) {stale=true;}
   assert(stale);
   for(int i=0;i<500;++i) assert(tick(1)==0);

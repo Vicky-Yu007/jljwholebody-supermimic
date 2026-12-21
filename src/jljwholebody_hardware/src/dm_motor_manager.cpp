@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -385,7 +386,87 @@ const DmMotorDriver * MotorManager::find_driver(const std::string & name) const
   return it == drivers_.end() ? nullptr : it->second.get();
 }
 
+void MotorManager::BusCounts::observe(const CanFrame & frame, bool decoded)
+{
+  // validate_config requires master_id=0x10+can_id and can_id<16. Attribute
+  // rejections to the wire ID even if byte zero is missing or corrupt.
+  const uint32_t id = frame.arbitration_id - 0x10U;
+  if (id >= by_id.size()) {
+    return;
+  }
+  auto & c = by_id[id];
+  ++c.seen;
+  if (decoded) {
+    ++c.accepted;
+    c.bus_at_last_accept = ++accepted;
+    c.length = c.extended = c.low_id = c.register_like = c.other = 0;
+    c.last_reject = "none";
+  } else if (frame.is_extended_id) {
+    ++c.extended;
+    c.last_reject = "extended";
+  } else if (frame.size < 7U || frame.size > 8U) {
+    ++c.length;
+    c.last_reject = "length";
+  } else if ((frame.data[0] & 0x0FU) != id) {
+    ++c.low_id;
+    c.last_reject = "low_id";
+  } else if (frame.data[0] == id && frame.data[1] == 0 &&
+    (frame.data[2] == protocol::kRegisterReadOpcode ||
+    frame.data[2] == protocol::kRegisterWriteOpcode ||
+    frame.data[2] == protocol::kStoreParametersOpcode))
+  {
+    ++c.register_like;
+    c.last_reject = "register_like";
+  } else {
+    ++c.other;
+    c.last_reject = "other";
+  }
+}
+
+void MotorManager::enable_feedback_diagnostics()
+{
+  for (const auto & config : configs_) {
+    feedback_counts_.try_emplace(config.interface_name);
+  }
+}
+
+std::string MotorManager::feedback_diagnostics(const std::string & name) const
+{
+  if (feedback_counts_.empty()) {
+    return "rx_diag=disabled";
+  }
+  const auto * driver = find_driver(name);
+  if (!driver) {
+    return "rx_diag=unknown_motor";
+  }
+  const auto & cfg = driver->config();
+  const auto & bus = feedback_counts_.at(cfg.interface_name);
+  const auto & c = bus.by_id.at(cfg.can_id);
+  std::ostringstream out;
+  out << "rx_id=0x" << std::hex << cfg.master_id << std::dec
+      << ", rx_seen=" << c.seen << ", rx_decoded=" << c.accepted
+      << ", rx_rejected=" << (c.seen - c.accepted)
+      << ", rx_peers_decoded_since_last=" << (bus.accepted - c.bus_at_last_accept)
+      << ", rx_rejected_since_last=" << (c.length + c.extended + c.low_id + c.register_like + c.other)
+      << " (length=" << c.length << ", extended=" << c.extended << ", low_id=" << c.low_id
+      << ", register_like=" << c.register_like << ", other=" << c.other
+      << ", last_reject=" << c.last_reject << ")";
+  return out.str();
+}
+
 std::optional<MotorManager::FeedbackMatch> MotorManager::handle_feedback_frame(
+  const std::string & interface_name,
+  const CanFrame & frame)
+{
+  if (feedback_counts_.empty()) {
+    return match_feedback_frame(interface_name, frame);
+  }
+  auto match = match_feedback_frame(interface_name, frame);
+  feedback_counts_.at(interface_name).observe(frame, match.has_value());
+  return match;
+}
+
+std::optional<MotorManager::FeedbackMatch> MotorManager::match_feedback_frame(
   const std::string & interface_name,
   const CanFrame & frame)
 {

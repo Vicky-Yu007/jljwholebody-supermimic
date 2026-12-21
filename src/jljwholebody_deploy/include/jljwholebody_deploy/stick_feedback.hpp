@@ -8,22 +8,27 @@
 namespace jljwholebody_deploy {
 class StickFeedback {
 public:
+  using Ticks = std::array<unsigned,29>;
   using Vector = std::array<double,29>;
   void reset() { *this = StickFeedback{}; }
   void correct(double *q, double *v, unsigned ticks, double roll_kd) {
-    if (ticks > 5 || !(roll_kd > 0)) throw std::runtime_error("Invalid stick feedback age or gain");
-    if (ticks >= 2) {
+    Ticks ages;
+    ages.fill(ticks);
+    correct(q, v, ages, roll_kd);
+  }
+  // Observer age is local to each measurement. The separate watchdog
+  // still checks every motor, including the arms, before calling us.
+  void correct(double *q, double *v, const Ticks &ages, double roll_kd) {
+    if (!std::isfinite(roll_kd) || !(roll_kd > 0) ||
+        *std::max_element(ages.begin(), ages.end()) > 5)
+      throw std::runtime_error("Invalid stick feedback age or gain");
+    for (unsigned j=0; j<29; ++j) {
+      const unsigned ticks=ages[j];
+      if (ticks < 2) continue;
       const auto &old = history_[(cursor_ + 6 - ticks) % 6];
-      for (unsigned j=0; j<29; ++j) {
-        v[j] += 0.65 * (history_[cursor_][j] - old[j]);
-        q[j] += (ticks <= 4 ? .25 : .05) * .002 * ticks * v[j];
-      }
-    }
-    // Reduce delayed waist derivative feedback as the sample age approaches 10 ms.
-    // Applies only to the PD path, never to policy input or arming checks.
-    if (ticks > 3) {
-      const double scale = 1.0 - .175 * (ticks - 3);
-      for (auto j : {13,14}) v[j] *= scale;
+      v[j] += 0.65 * (history_[cursor_][j] - old[j]);
+      q[j] += (ticks <= 4 ? .25 : .05) * .002 * ticks * v[j];
+      if (ticks > 3 && (j==13 || j==14)) v[j] *= 1.0 - .175 * (ticks - 3);
     }
     if (roll_kd > 2.) {
       for (auto j : {5,11}) {
