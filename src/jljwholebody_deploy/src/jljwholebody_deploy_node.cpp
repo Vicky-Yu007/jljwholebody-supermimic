@@ -47,6 +47,7 @@
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/stick_imu_check.hpp"
+#include "jljwholebody_deploy/stick_imu_observation.hpp"
 #include "jljwholebody_deploy/wholebody_policy.hpp"
 #include "jljwholebody_hardware/dm_motor_manager.hpp"
 #include "jljwholebody_hardware/parallel_kinematics.hpp"
@@ -956,6 +957,8 @@ struct JoySnapshot
 using StickImuCheck = jljwholebody_deploy::StickImuCheck;
 struct ImuSnapshot
 {
+  // Both values originate from one validated message under imu_mutex_.
+  std::optional<jljwholebody_deploy::StickImuObservation> stick_sample;
   StickImuCheck::Result alignment {StickImuCheck::Result::Insufficient};
   tf2::Quaternion orientation;
   std::array<double, 3> angular_velocity {0.0, 0.0, 0.0};
@@ -965,6 +968,8 @@ struct ImuSnapshot
 
 struct LogicalJointState
 {
+  // Policy prediction and the measured positions must use the same batch.
+  double stick_leg_ms {0.};
   std::vector<double> positions;
   std::vector<double> velocities;
   std::vector<double> efforts;
@@ -2436,6 +2441,12 @@ private:
       require(latest_imu_.valid && std::abs(latest_imu_.orientation.dot(expected))>1.-1e-10 &&
         latest_imu_.angular_velocity==std::array<double, 3>{.1,-.11,.03},
         "DM-L1 orientation conversion or gyro sign");
+      if (config_.imu_filter.enabled && compensate_) {
+        require(latest_imu_.stick_sample &&
+          std::abs(latest_imu_.stick_sample->yaw-2.5)<1e-6 &&
+          std::abs(latest_imu_.stick_sample->omega[1]+.11)<1e-6,
+          "paired IMU snapshot");
+      }
       latest_imu_={};
       stick_imu_check_.reset();
       filtered_imu_valid_=false;
@@ -2465,6 +2476,18 @@ private:
       const auto j=feedback_index_[i];
       require(std::abs(latest_commanded_targets_.at(j)-fixed_hold_positions_.at(j)+.04)<1e-6,
         "fixed pitch trim");
+    }
+    {
+      const auto stamp=SteadyClock::now();
+      auto batch=states;
+      for (auto & motor : batch) motor.stamp=stamp-std::chrono::milliseconds(9);
+      require(std::abs(common_leg_ms(batch,stamp)-9.)<1.e-6, "leg feedback age");
+      for (auto & motor : batch) {
+        if (!stick_leg_motor(motor.name)) motor.stamp=stamp;
+        if (motor.name.find("_knee")!=std::string::npos)
+          motor.stamp=stamp-std::chrono::milliseconds(7);
+      }
+      require(std::abs(common_leg_ms(batch,stamp)-7.)<1.e-6, "freshest leg in snapshot");
     }
     require(update_logical_state(states,true), "parallel feedback solve");
     latest_imu_.orientation=tf2::Quaternion(0,0,0,1);
@@ -2946,6 +2969,31 @@ private:
     return commands;
   }
 
+  static bool stick_leg_motor(const std::string & name)
+  {
+    return name.find("_hip_") != std::string::npos ||
+           name.find("_knee") != std::string::npos ||
+           name.find("_ankle_parallel_") != std::string::npos;
+  }
+
+  static double common_leg_ms(
+    const std::vector<MotorState> & states, SteadyClock::time_point stamp)
+  {
+    auto newest = SteadyClock::time_point::min();
+    unsigned count = 0;
+    for (const auto & motor : states) {
+      if (!stick_leg_motor(motor.name)) continue;
+      if (!motor.valid || motor.stamp > stamp) return 0.;
+      newest = std::max(newest, motor.stamp);
+      ++count;
+    }
+    if (count != 12) return 0.;
+    const double age = std::chrono::duration<double, std::milli>(stamp-newest).count();
+    // No extrapolation outside the calibrated range. The all-axis
+    // watchdog independently rejects stale feedback before motor output.
+    return age <= 10. ? age : 0.;
+  }
+
   bool update_logical_state(
     const std::vector<MotorState> & states,
     const bool strict)
@@ -2961,6 +3009,7 @@ private:
     next_state.velocities.assign(config_.policy.joint_names.size(), 0.0);
     next_state.efforts.assign(config_.policy.joint_names.size(), 0.0);
     next_state.stamp = SteadyClock::now();
+    if (stick_ && compensate_) next_state.stick_leg_ms = common_leg_ms(states, next_state.stamp);
     next_state.valid = true;
 
     for (const auto & binding : direct_joint_bindings_) {
@@ -3345,6 +3394,14 @@ private:
           compute_projected_gravity(snapshot.orientation), snapshot.angular_velocity);
       }
       latest_imu_ = apply_imu_filter_locked(snapshot);
+      if (stick_ && compensate_ && config_.imu_filter.enabled) {
+        const tf2::Matrix3x3 rotation(snapshot.orientation);
+        latest_imu_.stick_sample = jljwholebody_deploy::StickImuObservation{
+          {float(snapshot.angular_velocity[0]), float(snapshot.angular_velocity[1]),
+           float(snapshot.angular_velocity[2])},
+          compute_projected_gravity(snapshot.orientation),
+          std::atan2(rotation[1][0], rotation[0][0])};
+      }
     }
 
     const auto callback_time = SteadyClock::now();
@@ -3709,7 +3766,7 @@ private:
       if (stick_) stick_->reset();
       danc_applied_generation_ = generation;
     }
-    const std::array<float, 3> angular_velocity {
+    std::array<float, 3> angular_velocity {
       static_cast<float>(imu.angular_velocity[0]),
       static_cast<float>(imu.angular_velocity[1]),
       static_cast<float>(imu.angular_velocity[2])};
@@ -3729,12 +3786,25 @@ private:
         jljwholebody_deploy::Stick::max_speed(state.velocities.data(), state.velocities.size()));
     }
     auto gravity = compute_projected_gravity(imu.orientation);
+    double policy_yaw = 0.;
     auto positions = state.positions;
     if (stick_ && compensate_) {
       if (positions.size()!=29 || state.velocities.size()!=29)
         throw std::runtime_error("Invalid stick observation");
+      // Gate and watchdog use the original filtered snapshot. Only modify
+      // the inference/heading copies, never latest_imu_ or the sensor topic.
+      const double feedback_ms = state.stick_leg_ms;
+      const tf2::Matrix3x3 rotation(imu.orientation.normalized());
+      policy_yaw = std::atan2(rotation[1][0], rotation[0][0]);
+      if (imu.stick_sample) {
+        jljwholebody_deploy::StickImuObservation obs{angular_velocity, gravity, policy_yaw};
+        stick_->align_imu(obs, *imu.stick_sample, feedback_ms);
+        angular_velocity = obs.omega;
+        gravity = obs.gravity;
+        policy_yaw = obs.yaw;
+      }
       stick_->prepare_observation(positions.data(), state.velocities.data(), angular_velocity,
-        gravity, stick_feedback_ms_.load(), *danc_policy_);
+        gravity, feedback_ms, *danc_policy_);
     }
     const auto & targets = danc_policy_->step(
       positions, state.velocities, angular_velocity, gravity, frame);
@@ -3743,9 +3813,10 @@ private:
       danc_targets_ = targets;
       if (stick_ && compensate_) {
         stick_->compensate_idle(danc_targets_.data(), state.positions.data(), *danc_policy_);
-        const tf2::Matrix3x3 rotation(imu.orientation.normalized());
         stick_->compensate_heading(danc_targets_.data(), state.positions.data(), *danc_policy_,
-          std::atan2(rotation[1][0], rotation[0][0]), frame);
+          policy_yaw, frame);
+        if (imu.stick_sample)
+          stick_->compensate_stop(danc_targets_.data(), *danc_policy_, state.stick_leg_ms);
       }
       danc_last_policy_time_ = step_start;
       if (stick_) {
@@ -4587,9 +4658,7 @@ private:
           oldest=&motor;
           age=sample_age;
         }
-        if (motor.name.find("_hip_")!=std::string::npos ||
-            motor.name.find("_knee")!=std::string::npos ||
-            motor.name.find("_ankle_parallel_")!=std::string::npos) {
+        if (stick_leg_motor(motor.name)) {
           common_leg_age=std::min(common_leg_age,sample_age);
           ++leg_count;
         }

@@ -75,7 +75,7 @@ class Commands:
             row[f'speed{i}_m_s'] = speed[end-50:end+1].max()
 
 
-def run(case, long_pause=False):
+def run(case, long_pause=False, imu_path='original'):
     pitch, sensor_ms, target_ms, imu, feedback_ms = case
     row = dict.fromkeys(FIELDS + DIAGNOSTICS, float('nan'))
     row.update(dict.fromkeys(PHASES, 'missing'))
@@ -91,6 +91,8 @@ def run(case, long_pause=False):
             d.qpos[:7] = pitched_root_pose(m, d.qpos.copy(), pitch, 0)[0]
             mj.mj_forward(m, d)
         commands = Commands((sensor_ms//20, target_ms//20, imu), long_pause)
+        commands.imu_path = imu_path
+        commands.noise_seed = None
         name, roll_kd, pitch_kd = tests[0][:3]
         if name != 'fixed':
             raise RuntimeError('The baseline test must start in fixed')
@@ -105,6 +107,7 @@ def run(case, long_pause=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--long-pause', action='store_true')
+    parser.add_argument('--imu-path', choices=['original', 'filtered', 'paired'], default='original')
     opt = parser.parse_args()
     cases = PAUSE_CASES if opt.long_pause else CASES
     if os.environ.get('STAND_TRACE_DIR'):
@@ -112,6 +115,6 @@ if __name__ == '__main__':
     writer = csv.DictWriter(sys.stdout, fieldnames=FIELDS + PHASES + FLAGS + DIAGNOSTICS)
     writer.writeheader()
     with mp.get_context('fork').Pool(min(len(cases), int(os.environ.get('STAND_WORKERS', 5))), maxtasksperchild=1) as pool:
-        for result in pool.imap_unordered(partial(run, long_pause=opt.long_pause), cases):
+        for result in pool.imap_unordered(partial(run, long_pause=opt.long_pause, imu_path=opt.imu_path), cases):
             writer.writerow(result)
             sys.stdout.flush()

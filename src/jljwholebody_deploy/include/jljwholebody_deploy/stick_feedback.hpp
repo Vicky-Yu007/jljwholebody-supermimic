@@ -26,9 +26,16 @@ public:
       const unsigned ticks=ages[j];
       if (ticks < 2) continue;
       const auto &old = history_[(cursor_ + 6 - ticks) % 6];
-      v[j] += 0.65 * (history_[cursor_][j] - old[j]);
-      q[j] += (ticks <= 4 ? .25 : .05) * .002 * ticks * v[j];
-      if (ticks > 3 && (j==13 || j==14)) v[j] *= 1.0 - .175 * (ticks - 3);
+      // At five ticks (10 ms), retain 1.5 ms of position prediction for
+      // parallel joints instead of dropping from 2 ms to 0.5 ms. Rely
+      // slightly less on the effort model for delayed ankle velocities.
+      const bool ankle = j == 4 || j == 5 || j == 10 || j == 11;
+      const bool waist = j == 13 || j == 14;
+      const double gain = ticks == 5 && ankle ? .60 : .65;
+      const double fraction = ticks < 5 ? .25 : (waist || ankle ? .15 : .05);
+      v[j] += gain * (history_[cursor_][j] - old[j]);
+      q[j] += fraction * .002 * ticks * v[j];
+      if (ticks > 3 && waist) v[j] *= 1.0 - .175 * (ticks - 3);
     }
     if (roll_kd > 2.) {
       for (auto j : {5,11}) {

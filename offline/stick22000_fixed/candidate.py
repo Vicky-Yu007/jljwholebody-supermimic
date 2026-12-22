@@ -18,6 +18,9 @@ class Native:
         lib.stick_open.restype = ct.c_void_p
         lib.stick_step_heading.argtypes = [ct.c_void_p, vec, ct.c_float, vec, ct.c_double, ct.c_double]
         lib.stick_step_heading.restype = ct.c_char_p
+        if hasattr(lib, 'stick_step_imu'):
+            lib.stick_step_imu.argtypes = lib.stick_step_heading.argtypes + [vec]
+            lib.stick_step_imu.restype = ct.c_char_p
         self.feedback_ms = 0.
         lib.stick_close.argtypes = [ct.c_void_p]
         lib.stick_close.restype = None
@@ -41,7 +44,10 @@ class Native:
         out = np.empty((self.count,30))
         phases = []
         for i,h in enumerate(self.handles):
-            p = self.lib.stick_step_heading(h,state[i],float(axis),out[i],self.feedback_ms,state[i,64])
+            if len(state[i]) == 72:
+                p = self.lib.stick_step_imu(h,state[i],float(axis),out[i],self.feedback_ms,state[i,64],state[i,65:])
+            else:
+                p = self.lib.stick_step_heading(h,state[i],float(axis),out[i],self.feedback_ms,state[i,64])
             if not p:
                 raise RuntimeError('C++ step failed')
             phases.append(p.decode())

@@ -62,6 +62,49 @@ def support_snapshot(effort, velocity, stiffness, damping):
  if _takeover.support_snapshot(*args,out): raise ValueError("Bad fixed support snapshot")
  return out
 
+class FilteredImu:
+ """500 Hz approximation of the deployment filter, before the policy delay."""
+ def __init__(self,d,seed):
+  from handoff import cfg
+  settings=cfg['imu_filter']
+  if not settings['enabled'] or settings['cutoff_hz']!=20.:
+   raise RuntimeError('This regression expects the 20 Hz deployment filter')
+  self.alpha=1.-math.exp(-2.*math.pi*settings['cutoff_hz']*.002)
+  self.rng=np.random.default_rng(seed) if seed is not None else None
+  self.q=None
+  self.update(d)
+
+ def update(self,d):
+  q=d.qpos[3:7].copy()
+  w=d.qvel[3:6].copy()
+  if self.rng is not None:
+   # Shared measurement noise, applied once before filtering. Approximate
+   # high-frequency residuals, not a full model of the sensor.
+   mj.mju_quatIntegrate(q,self.rng.normal(0.,math.radians(.001),3),1.)
+   w+=self.rng.normal(0.,(.012,.016,.012),3)
+  self.sample=(q,w)
+  if self.q is None:
+   self.q,self.w=q.copy(),w.copy()
+   return
+  dot=float(self.q @ q)
+  if dot<0.: q=-q
+  angle=math.acos(min(1.,abs(dot)))
+  a=self.alpha
+  if angle<1e-7:
+   self.q+=a*(q-self.q)
+  else:
+   self.q=(self.q*math.sin((1.-a)*angle)+q*math.sin(a*angle))/math.sin(angle)
+  self.q/=np.linalg.norm(self.q)
+  self.w+=a*(w-self.w)
+
+ def inputs(self,paired):
+  def pack(q,w):
+   r=np.empty(9)
+   sensor_rotation(q,r)
+   return np.concatenate([w,-r[6:9],[math.atan2(r[3],r[0])]])
+  filtered=pack(self.q,self.w)
+  return np.concatenate([filtered,pack(*self.sample)]) if paired else filtered
+
 def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, release_test=None):
  name,roll,pitch,feedback,lag,onset=args
  for j in range(15,29):
@@ -88,11 +131,16 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
  commanded=np.zeros(29);requested=np.zeros(29)
  stat=np.zeros(94);tau=np.zeros(29);r=np.empty(9);states=[];targets=[];buf=[];direct_hits=0;speed=[];tilt=[];x=[];error=0;drift=0;phase=''
  ticks=getattr(release_test,"ticks",1850)
+ imu_path=getattr(release_test,'imu_path','original')
+ stream=FilteredImu(d,release_test.noise_seed) if imu_path!='original' else None
  for t in range((100 if screen else ticks) if viewer is None else 10**9):
   if t==550:d.qvel[1]+=side
   mj.mju_quat2Mat(r,d.qpos[3:7]);tilt.append(math.degrees(math.acos(np.clip(r[8],-1,1))))
-  sensor_rotation(d.qpos[3:7],r)
-  obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9],[math.atan2(r[3],r[0])]])
+  if stream is None:
+   sensor_rotation(d.qpos[3:7],r)
+   obs=np.concatenate([d.qpos[7:],d.qvel[6:],d.qvel[3:6],-r[6:9],[math.atan2(r[3],r[0])]])
+  else:
+   obs=np.concatenate([d.qpos[7:],d.qvel[6:],stream.inputs(imu_path=='paired')])
   if t:
    if feedback:obs[:29],obs[29:58]=buf[max(0,len(buf)-feedback)]
    for j in (4,5,10,11,13,14):obs[j]=stat[7+j];obs[j+29]=stat[36+j]
@@ -103,6 +151,9 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
   state=states[max(0,len(states)-1-sd)].copy()
   angle=math.radians(imu);c,s=math.cos(angle),math.sin(angle)
   state[61],state[63]=state[61]*c-state[63]*s,state[61]*s+state[63]*c
+  if imu_path=='paired':
+   state[68],state[70]=state[68]*c-state[70]*s,state[68]*s+state[70]*c
+   state[66]+=gyro
   state[59]+=gyro;state[:29]+=pattern*math.radians(enc)
   axis = (250<=t<850 or 1150<=t<1550) if viewer is None else viewer.axis
   if release_test is not None:
@@ -126,6 +177,7 @@ def trial(args, viewer=None, initial=None, peak=0., duration=1., screen=False, r
    if error or not np.isfinite(tau).all():error=error or 99;break
    direct_hits+=np.count_nonzero(abs(tau[direct])>=cap[direct]-.031)
    d.ctrl[:]=tau[ids];mj.mj_step(m,d)
+   if stream is not None:stream.update(d)
    if d.qpos[2]<.4 or not np.isfinite(d.qpos).all():error=98;break
   if error or tilt[-1]>50:break
   x.append(d.qpos[0]);speed.append(np.linalg.norm(d.qvel[:2]))

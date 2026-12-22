@@ -150,6 +150,13 @@ def run(job, *, ankle_trace=None):
                     mj.mju_quat2Mat(rotation, smooth_q)
             if step % 10 == 0:
                 state = np.r_[p, v, gyro, -rotation[6:9], math.atan2(rotation[3], rotation[0])]
+                if signal == 'dm_l1' and variant == 'filtered':
+                    # Pair the filtered input with the same corrected sample
+                    # for the policy only. Tests of legacy inputs stay separate.
+                    sampled = np.empty(9)
+                    sensor_rotation(d.qpos[3:7], sampled)
+                    state = np.r_[state, d.qvel[3:6], -sampled[6:9],
+                                  math.atan2(sampled[3], sampled[0])]
                 if signal == 'gyro_xy' and variant != 'aligned_hypothesis':
                     state[58:60] *= -1
                 if signal == 'gravity_xy' and variant != 'aligned_hypothesis':

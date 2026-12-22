@@ -8,6 +8,7 @@
 #include <vector>
 #include "stick_attitude.hpp"
 #include "stick_heading.hpp"
+#include "stick_imu_observation.hpp"
 
 namespace jljwholebody_deploy {
 class Stick {
@@ -23,6 +24,10 @@ class Stick {
   StickHeading heading_;
   bool started_=false;
   double lead_=0.;
+  double stop_roll_=0.;
+  bool stop_roll_valid_=false;
+  double gyro_mix_=1.;
+  double initial_pitch_mix_=0.;
 public:
   const char *gate="settling";
   const char *phase="standing";
@@ -46,6 +51,7 @@ public:
     if(stops_.size()!=6 || next!=n) throw std::runtime_error("Incomplete stick goals");
   }
   void reset() {
+    stop_roll_=0.; stop_roll_valid_=false; gyro_mix_=1.; initial_pitch_mix_=0.;
     tick_=quiet_=frame_=cursor_=0; idle_ticks_=0; fade_=30; gate="settling";
     attitude_={}; heading_={}; started_=false; lead_=0.;
     chosen_=-1; held_=armed_=false; state_=Standing; phase="standing";
@@ -120,6 +126,62 @@ public:
     // Do not pin the legs to the asymmetric stance of a single-support stop.
     const bool anchor = chosen_ >= 0 && !stops_[chosen_].single_support;
     heading_.update(target, position, policy, yaw, phase, frame, lead_, anchor);
+  }
+  // The 20 Hz gyro is less noisy during the pre-walk hold. Fade out
+  // the extra gyro term over 1 s after the initial 2 s, then fade it
+  // back over 10 policy ticks on the first accepted start.
+  void align_imu(StickImuObservation &obs, const StickImuObservation &sample, double age_ms) {
+    // Latch the entry angle only. A later sway must not turn this on
+    // in a level start. Keep the original hold up to 3 degrees and
+    // blend continuously to the full lead at 4 degrees.
+    if (tick_==1) {
+      constexpr double degree = 0.017453292519943295;
+      const double entry = std::atan2(std::abs(double(obs.gravity[0])), -double(obs.gravity[2]));
+      initial_pitch_mix_ = std::clamp(entry/degree - 3., 0., 1.);
+    }
+    const auto filtered=obs.omega;
+    obs.align(sample,age_ms,started_ || state_==Walking);
+    // During the initial hold, bridge the reduced gyro correction with
+    // bounded pitch prediction. Taper it out as full gyro recovery takes
+    // over. Use the filtered rate to avoid amplifying measurement noise.
+    if (initial_pitch_mix_>0. && !started_ && state_==Standing && tick_<100 &&
+        age_ms>6. && age_ms<10.) {
+      const double lag_mix = 1. - std::abs(age_ms-8.)/2.;
+      const double fade = std::min(1., (100-tick_)/30.);
+      const double pitch = std::clamp(.030*filtered[1],-.015,.015)*lag_mix*fade*initial_pitch_mix_;
+      const double x = obs.gravity[0], z = obs.gravity[2];
+      const double c = std::cos(pitch), s = std::sin(pitch);
+      obs.gravity[0] = float(c*x - s*z);
+      obs.gravity[2] = float(s*x + c*z);
+    }
+    if (started_ || state_==Walking) gyro_mix_=std::min(1.,gyro_mix_+.1);
+    else if (tick_>100) gyro_mix_=std::max(0.,gyro_mix_-.02);
+    if (gyro_mix_<1.) {
+      for (int i=0; i<3; ++i)
+        obs.omega[i]=float(filtered[i]+gyro_mix_*(obs.omega[i]-filtered[i]));
+    }
+  }
+  // Only for the paired 20 Hz IMU path. Compensate a small part of
+  // the extra delay above 8 ms, after braking has completed. Never
+  // modify measured velocities, the ready gate or the ONNX history.
+  template<class Policy>
+  void compensate_stop(double *target, const Policy &policy, double age_ms) {
+    const std::string_view status(phase);
+    if (status!="stopped" && status!="ready_stopped") {
+      stop_roll_valid_=false;
+      return;
+    }
+    const auto &joint=policy.policy_joint(13);  // waist roll in policy order
+    auto &roll=target[joint.hardware_index];
+    if (!std::isfinite(roll) || !std::isfinite(age_ms) || age_ms<0. || age_ms>10.)
+      throw std::runtime_error("Invalid stop target or feedback age");
+    if (stop_roll_valid_ && age_ms>8.) {
+      const double lead=(age_ms-8.)/10.;
+      const double change=std::clamp(lead*(roll-stop_roll_),-.012,.012);
+      roll=std::clamp(roll+change,joint.lower,joint.upper);
+    }
+    stop_roll_valid_=true;
+    stop_roll_=roll;
   }
   static float max_speed(const double *velocity, std::size_t count) {
     if (count != 29) throw std::runtime_error("Expected 29 joint speeds");

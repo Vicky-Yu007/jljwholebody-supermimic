@@ -45,6 +45,22 @@
 
 **速度反馈的局限。** 由录包瞬间重建姿态时没有真实足底预载。18 组中有 11 组的仿真电机转速曾超过 ±10 rad/s 反馈编码范围。`--encoded-velocity` 按该范围裁剪并做 12 位量化，只作用于仿真反馈。此时 18 组接管和 9 组 62 秒两次起停均通过，不能据此确认真机电机速度或固件量程。另从 fixed 连续站立 5 秒后接管的 44 组均未超出该范围，切换时再施加扰动的 44 组中新旧版本各有 2 组超出。现场仍须核对实际固件量程和速度记录，不要通过增大量程或放宽保护来消除告警。
 
+### 腰部和踝关节延迟反馈复测
+
+手柄版的 PD 反馈按每个关节的时间戳分档。对并联腰部与双踝，反馈年龄舍入到 5 个控制周期时，位置预测时长由 0.5 ms 调为 1.5 ms。踝关节速度估计中，力矩模型的修正系数由 0.65 调为 0.60。其余延迟档位沿用原计算。所有电机仍由 10 ms 原始反馈超时保护覆盖。策略权重、手柄阈值和动作片段保持原样。
+
+下面的 `--combined` 用三次现场记录的初始状态做 24 组闭环仿真。每组叠加 20 ms 策略输入延迟、20 ms 目标延迟、±2° 俯仰偏差、8 或 10 ms 电机反馈延迟，双踝速度分别采用未量化值和 ±10 rad/s 的 12 位编码值。接管后站立 30 s，前推 12 s、回中 6 s，再前推 8 s、回中 6 s。此处从记录重建初态，未重放整段 fixed。原 44 项仍单独验证 fixed 过渡。
+
+复测同时要求两次进入 `walk`，再次起步经过 `restart_transfer`。首个 `ready_stopped` 对应 `stop1_s` 和 `stop2_s`，随后的持续就绪情况看 `ready1_tail_s` 和 `ready2_tail_s`。另记录松杆观察期最后 1 s 内的仿真腰部侧倾角速度绝对值峰值、踝关节逻辑限幅与电机速度超编码范围的次数。脚本退出非零时仍保留结果和失败原因。默认的 `--imu-path original` 沿用原长回放的观测。双踝和腰部在策略观测中取上一控制周期的并联解算值，与直驱轴的理想取样相差一个 2 ms 周期。仿真没有复现物理总线抖动和异步收帧。
+
+`--imu-path filtered` 在 500 Hz 物理步上近似 20 Hz 姿态和角速度低通。`--imu-path paired` 再向手柄策略提供同一输入消息经安装变换后的滤波前样本。两个样本共享偏差、测量噪声和观测延迟。站稳判定和保护始终使用原来的滤波信号。仅推理和航向修正使用有界差值。按同一关节快照中最新的腿部反馈计算增益，6 ms 及以下不修正，至 8 ms 线性增至 1，重力向量差在归一化前限为 0.025，航向差限为 0.025 rad。2 s 滤波接管检查也使用配对路径。
+
+- 接管时，在最新腿部反馈年龄不超过 8 ms 时，角速度差最多补偿 0.12 rad/s。8 至 10 ms 内上限线性增至 0.25 rad/s。前 2 s 结束后用 1 s 淡出角速度差值，静站期间继续读取低通后的角速度。首次接受推杆后用 10 个策略周期恢复角速度修正，行走时修正上限为 0.25 rad/s。
+- 仅在首次接管时读取滤波后的初始俯仰角。绝对值不超过 3° 时保持原控制，3° 到 4° 之间逐渐增加预测权重，达到 4° 时使用完整权重。接管后的晃动不会重新触发。前 2 s 用滤波后的俯仰角速度短时预测策略所用的重力方向。反馈年龄从 6 到 8 ms 时，预测权重从 0 线性增至 1，再到 10 ms 时减至 0，此时角速度差修正已达到完整上限。预测时间为 30 ms，角度修正最多 0.015 rad，在 1.4 到 2 s 之间线性退出。该修正只用于手柄策略的初始站立，不改动 IMU 消息、接管判定、关节限位和反馈超时。
+- 收步片段结束后，在 `stopped` 和 `ready_stopped` 阶段记录上一个腰部侧倾目标。仅在反馈年龄超过 8 ms 时，沿相邻目标的变化方向做小幅预测。10 ms 时增量为目标差的 20%，增量限于 ±0.012 rad，最终目标仍受原关节限位约束。首次进入和退出该阶段时不增加修正。再次推杆仍需满足原有就绪条件。
+
+可选的 `--noise-seed 22000` 在滤波前添加零均值独立高斯噪声。每轴姿态标准差为 0.001°，角速度三轴分别为 0.012、0.016、0.012 rad/s。各初态种子为指定值加窗口序号。量级参考已有静态记录的高频残差，无法覆盖低频变化、丢包或实际设备差异。
+
 ## 增加侧倾补偿前的离线结果
 
 | 检查 | 结果 | 说明 |
@@ -97,6 +113,13 @@ git archive 068d45adfdcfe6d5b99c1628c2fe0af1429ed4c3 offline/stick22000_fixed sr
   "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" --encoded-velocity > "$work/walk_encoded.csv"
   "$PYTHON" -B "$sim/replay_observations.py" "$WINDOWS" "$work/recalculated.csv"
   "$PYTHON" -B "$sim/incident_replay.py" "$WINDOWS" "$work/controls" --baseline-mit "$work/oldbuild/mit.so"
+  "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" --combined > "$work/combined.csv"
+  "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" --combined --imu-path paired > "$work/paired.csv"
+  "$PYTHON" -B "$sim/check_incident_walk.py" "$WINDOWS" "$INDEPENDENT" --combined --imu-path paired --noise-seed 22000 > "$work/noisy.csv"
+  "$PYTHON" -B "$sim/stand30.py" --imu-path paired > "$work/paired_stand30.csv"
+  "$PYTHON" -B "$sim/report_stand30.py" "$work/paired_stand30.csv"
+  "$PYTHON" -B "$sim/stand30.py" --imu-path paired --long-pause > "$work/paired_pause.csv"
+  "$PYTHON" -B "$sim/report_stand30.py" --long-pause "$work/paired_pause.csv"
 )
 ```
 

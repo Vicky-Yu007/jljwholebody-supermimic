@@ -1,3 +1,4 @@
+#include "jljwholebody_deploy/stick_imu_observation.hpp"
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
@@ -46,7 +47,32 @@ static void check_imu_alignment() {
   assert(run(0.,1.,.01)==Result::Insufficient);
 }
 
+static void check_paired_imu() {
+  using Obs = jljwholebody_deploy::StickImuObservation;
+  const Obs filtered{{0.f,0.f,0.f},{0.f,0.f,-1.f},3.14};
+  const Obs sample{{3.f,4.f,0.f},{0.f,.6f,-.8f},-3.14};
+  auto obs=filtered;
+  obs.align(sample,6.);
+  assert(obs.gravity==filtered.gravity && obs.omega==filtered.omega && obs.yaw==filtered.yaw);
+  obs.align(sample,10.);
+  assert(std::hypot(obs.omega[0],obs.omega[1])>0. &&
+         std::hypot(obs.omega[0],obs.omega[1])<.25001);
+  assert(obs.gravity[1]>0.f && obs.gravity[1]<.026f);
+  assert(std::abs(std::hypot(obs.gravity[1],obs.gravity[2])-1.)<1.e-6);
+  assert(obs.yaw>3.14 && obs.yaw<3.144);
+  auto smooth=filtered;
+  smooth.align(sample,7.);
+  assert(std::abs(smooth.omega[0]-.5*obs.omega[0])<1.e-6);
+  for (double bad : {-1.,10.1,std::numeric_limits<double>::quiet_NaN()}) {
+    try { obs.align(sample,bad); assert(false); } catch (const std::runtime_error &) {}
+  }
+  auto invalid=sample;
+  invalid.omega[2]=std::numeric_limits<float>::infinity();
+  try { obs.align(invalid,10.); assert(false); } catch (const std::runtime_error &) {}
+}
+
 static void check_takeover() {
+  check_paired_imu();
   check_imu_alignment();
   using namespace jljwholebody_deploy;
   assert(stick_takeover_weight(0.,1.)==0. && stick_takeover_weight(1.,1.)==1.);
@@ -236,6 +262,50 @@ static void check_attitude(const YAML::Node &p) {
   }
 }
 
+// The estimator affects the PD copy only. Exercise both members of each
+// parallel pair and distinguish the oldest admissible sample from a timeout.
+static void check_delayed_pairs() {
+  using Observer = jljwholebody_deploy::StickFeedback;
+  Observer observer;
+  Observer::Vector q{}, v{};
+  v.fill(1.);
+  observer.correct(q.data(),v.data(),4,1.25);
+  for (unsigned i : {4U,5U,10U,11U,13U,14U})
+    assert(std::abs(q[i]-.002)<1.e-12);
+
+  q.fill(0.); v.fill(1.);
+  Observer::Ticks age{};
+  for (unsigned i : {4U,5U,10U,11U,13U,14U,17U}) age[i]=5;
+  observer.correct(q.data(),v.data(),age,1.25);
+  for (unsigned i : {4U,5U,10U,11U})
+    assert(std::abs(q[i]-.0015)<1.e-12);
+  for (unsigned i : {13U,14U}) {
+    assert(std::abs(q[i]-.0015)<1.e-12);
+    assert(std::abs(v[i]-.65)<1.e-12);
+  }
+  assert(q[12]==0. && q[16]==0. && q[17]==.0005);
+  Observer::Vector effort{};
+  effort[4]=3.; effort[10]=-2.;
+  observer.record(effort.data());
+  q.fill(0.); v.fill(0.);
+  observer.correct(q.data(),v.data(),age,1.25);
+  for (unsigned i : {4U,10U}) {
+    double predicted=0.;
+    for (unsigned j : {4U,10U})
+      predicted+=((double(i==j)-jljwholebody_deploy::stick_decay[i][j])/.8)*effort[j];
+    assert(std::abs(v[i]-.60*predicted)<1.e-12);
+  }
+  observer.reset();
+  q.fill(0.); v.fill(0.);
+  observer.correct(q.data(),v.data(),age,1.25);
+  for (const double x:v) assert(x==0.);
+  age[17]=6;
+  bool rejected=false;
+  try {observer.correct(q.data(),v.data(),age,1.25);}
+  catch (const std::runtime_error &) {rejected=true;}
+  assert(rejected);
+}
+
 static void check_effort() {
   using jljwholebody_deploy::stick_waist_yaw_effort;
   double prev=0.;
@@ -278,7 +348,85 @@ int main(int argc,char **argv) {
   check_takeover();
   check_heading();
   check_attitude(p);
+  {
+    using Obs = jljwholebody_deploy::StickImuObservation;
+    Stick handoff(p);
+    // With no raw/filtered difference the only change is the bounded
+    // pitch lead. The tilt gate and the original sample stay untouched.
+    auto pitch = [&](double age, float rate, double deg=4.5) {
+      const double initial=deg*.017453292519943295;
+      const Obs raw{{0.f,rate,0.f},{float(std::sin(initial)),0.f,-float(std::cos(initial))},0.};
+      auto obs=raw;
+      handoff.align_imu(obs,raw,age);
+      assert(obs.omega==raw.omega && obs.yaw==raw.yaw);
+      assert(std::abs(std::hypot(obs.gravity[0],obs.gravity[2])-1.)<1.e-6);
+      return std::atan2(obs.gravity[0],-obs.gravity[2])-initial;
+    };
+    handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(6.,1.f))<1.e-6 && std::abs(pitch(10.,1.f))<1.e-6);
+    assert(std::abs(pitch(8.,.2f)-.006)<1.e-6);
+    assert(std::abs(pitch(7.,1.f)-.0075)<1.e-6);
+    assert(std::abs(pitch(9.,-1.f)+.0075)<1.e-6);
+    assert(std::abs(pitch(8.,2.f)-.015)<1.e-6);
+    for(int i=1;i<85;++i) handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,1.f)-.0075)<1.e-6);
+    for(int i=85;i<100;++i) handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,1.f))<1.e-6);
+    handoff.reset();
+    handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,1.f,2.5))<1.e-6);
+    handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,1.f,4.5))<1.e-6);
+    handoff.reset();
+    handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,1.f,-3.5)-.0075)<1.e-6);
+    handoff.reset();
+    handoff.step(0,-1,0,0);
+    assert(std::abs(pitch(8.,-1.f)+.015)<1.e-6);
+  }
+  {
+    using Obs = jljwholebody_deploy::StickImuObservation;
+    const Obs raw{{.1f,0.f,0.f},{0.f,0.f,-1.f},0.};
+    const Obs low{{0.f,0.f,0.f},{0.f,0.f,-1.f},0.};
+    Stick test(p);
+    for (int i=1;i<=260;++i) {
+      test.step(0,-1,0,0);
+      Obs obs=low;
+      test.align_imu(obs,raw,10.);
+      if (i<=100) assert(obs.omega==raw.omega);
+      if (i>=151) assert(obs.omega==low.omega);
+    }
+    test.step(1,-1,0,0);
+    Obs obs=low;
+    test.align_imu(obs,raw,10.);
+    assert(std::abs(obs.omega[0]-.01f)<1.e-6);
+    Bounds b;
+    std::array<double,29> out{};
+    test.phase="stopped";
+    test.compensate_stop(out.data(),b,10.);
+    test.phase="ready_stopped";
+    out[15]=.02;
+    test.compensate_stop(out.data(),b,10.);
+    assert(std::abs(out[15]-.024)<1.e-9);
+    out[15]=.4;
+    test.compensate_stop(out.data(),b,10.);
+    assert(std::abs(out[15]-.412)<1.e-9);
+    test.phase="restart_transfer";
+    test.compensate_stop(out.data(),b,10.);
+    test.phase="stopped";
+    out[15]=.2;
+    test.compensate_stop(out.data(),b,10.);
+    assert(out[15]==.2);
+    out[15]=.1;
+    test.compensate_stop(out.data(),b,8.);
+    assert(out[15]==.1);
+    test.reset();
+    obs=low;
+    test.align_imu(obs,raw,10.);
+    assert(obs.omega==raw.omega);
+  }
   check_effort();
+  check_delayed_pairs();
   std::cout<<"PASS stationary bias, raw tilt veto, reset and effort shaping\n";
   Stick s(p);
   auto tick=[&](float axis){return s.step(axis,-1,0,0);};
