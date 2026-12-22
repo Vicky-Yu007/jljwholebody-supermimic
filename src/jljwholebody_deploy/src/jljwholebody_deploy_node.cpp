@@ -3180,6 +3180,11 @@ private:
 
   bool stick_imu_ready(const ImuSnapshot & imu, SteadyClock::time_point now) const
   {
+    return stick_imu_within(imu,now,.25);
+  }
+
+  bool stick_imu_within(const ImuSnapshot & imu, SteadyClock::time_point now, double max_rate) const
+  {
     if (!imu.valid || now < imu.stamp ||
       now - imu.stamp > std::chrono::milliseconds(40) ||
       now - imu.stamp > to_steady_duration(config_.loop.imu_timeout_s) ||
@@ -3188,7 +3193,7 @@ private:
       return false;
     }
     return compute_projected_gravity(imu.orientation)[2] <= -.9961947F &&
-           std::hypot(imu.angular_velocity[0], imu.angular_velocity[1], imu.angular_velocity[2]) <= .25;
+           std::hypot(imu.angular_velocity[0], imu.angular_velocity[1], imu.angular_velocity[2]) <= max_rate;
   }
 
   // Only the single-threaded preflight executor collects these fields. The ROS header
@@ -3606,6 +3611,61 @@ private:
   using StandStop = jljwholebody_deploy::StickStandStop;
   StandStop stand_stop_;  // control thread only, never shared with the policy
 
+  // Control thread only. Preserve the last successfully issued fixed target by
+  // motor name (the TX and feedback arrays have different orders).
+  std::vector<NamedMitCommand> last_stick_fixed_;
+  SteadyClock::time_point last_stick_fixed_time_{};
+  std::optional<StandStop::Fixed> early_stop_target_;
+
+  std::optional<StandStop::Fixed> capture_stop_target(
+    const std::vector<MotorState> &states, SteadyClock::time_point now) const
+  {
+    StandStop::Fixed target{};
+    auto &pose=target.position;
+    if (states.size()!=pose.size() || last_stick_fixed_.size()!=pose.size() ||
+        now < last_stick_fixed_time_ || now-last_stick_fixed_time_ > std::chrono::milliseconds(4))
+      return std::nullopt;
+    for (size_t i=0; i<states.size(); ++i) {
+      const auto &s=states[i];
+      if (!s.valid || !s.rx_stamp || *s.rx_stamp>now || s.stamp>now ||
+          now-std::min(*s.rx_stamp,s.stamp)>std::chrono::milliseconds(10) ||
+          s.status!=jljwholebody_hardware::dm_motor::MotorStatus::kEnabled ||
+          !std::isfinite(s.position) || !std::isfinite(s.torque) || !(std::abs(s.velocity)<=.20))
+        return std::nullopt;
+      const auto it=std::find_if(last_stick_fixed_.begin(),last_stick_fixed_.end(),
+        [&](const auto &c){return c.name==s.name;});
+      if (it==last_stick_fixed_.end() || !std::isfinite(it->command.position) ||
+          ((stick_leg_motor(s.name) || s.name.find("waist")==0) &&
+           std::abs(it->command.position-s.position)>.10)) return std::nullopt;
+      pose[i]=it->command.position;
+    }
+    // Derive the pitch trim in motor coordinates from the configured ankle
+    // geometry. Never infer its sign from a CAN ID or a left/right convention.
+    unsigned ankles=0;
+    for (const auto &b:parallel_bindings_) {
+      const auto j=b.pitch_joint_index;
+      if (j!=feedback_index_[4] && j!=feedback_index_[10]) continue;
+      const auto index=[&](const std::string &name) {
+        return std::find_if(states.begin(),states.end(),
+          [&](const auto &s){return s.name==name;})-states.begin();
+      };
+      const size_t a=index(b.motor_1_name), c=index(b.motor_2_name);
+      if (a>=pose.size() || c>=pose.size() || a==c) return std::nullopt;
+      const double sign=danc_policy_->hardware_joint(j).direction;
+      const double pitch=fixed_hold_positions_.at(j)+sign*config_.stick_stand_pitch_rad;
+      std::string error;
+      double v1=0.,v2=0.;
+      if (!b.kinematics.joint_to_motor_velocities(
+          pitch,fixed_hold_positions_.at(b.roll_joint_index),pose[a],pose[c],
+          sign,0.,v1,v2,error) || !std::isfinite(v1) || !std::isfinite(v2)) return std::nullopt;
+      target.pitch_slope[a]=v1;
+      target.pitch_slope[c]=v2;
+      ++ankles;
+    }
+    if (ankles!=2) return std::nullopt;
+    return target;
+  }
+
   // Called after the ordinary 29 motor / IMU / joystick checks. No commands
   // leave this function on the trip tick, including for the unaffected legs.
   std::vector<NamedMitCommand> stationary_stop(
@@ -3613,18 +3673,27 @@ private:
     const JoySnapshot &joy, SteadyClock::time_point now)
   {
     const bool trip = mode == Mode::kDanc;
+    const bool quiet_imu = stick_imu_ready(imu,now);
+    // Admission and final hold require the ordinary quiet IMU. During the
+    // bounded brake only, monitor angular motion as well as the same 5° tilt.
+    const bool braking = mode==Mode::kStickStop && stand_stop_.braking();
+    bool early = false;
     if (!stick_ || !compensate_ || config_.danc_shadow_mode ||
         (!trip && mode != Mode::kStickStop) || states.size()!=29 || motor_configs_.size()!=29 ||
         !joy.valid || now < joy.stamp || now-joy.stamp > to_steady_duration(config_.loop.joy_timeout_s) ||
-        combo_pressed_passive(joy) || !stick_imu_ready(imu,now)) {
+        combo_pressed_passive(joy) || (!quiet_imu && !(braking && stick_imu_within(imu,now,.75)))) {
       throw std::runtime_error("Stick stop: invalid input, passive requested or unstable IMU");
     }
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
+      const auto phase=std::string_view(stick_phase_);
+      early=trip && early_stop_target_ && now>=danc_start_time_ &&
+        now-danc_start_time_<=std::chrono::milliseconds(60) &&
+        (phase=="standing" || phase=="takeover");
+      const bool settled=(phase=="standing" || phase=="ready") &&
+        now-danc_start_time_>=to_steady_duration(config_.danc_takeover_duration_s);
       if (current_mode_.load()!=mode || !current_joint_state_.valid ||
-          (trip && (danc_frame_!=0 || danc_complete_ ||
-           (std::string_view(stick_phase_)!="standing" && std::string_view(stick_phase_)!="ready") ||
-           now-danc_start_time_ < to_steady_duration(config_.danc_takeover_duration_s)))) {
+          (trip && (danc_frame_!=0 || danc_complete_ || (!early && !settled)))) {
         throw std::runtime_error("Stick timeout outside settled standing");
       }
     }
@@ -3649,7 +3718,8 @@ private:
         m.has_position_limit ? std::max(l.position_min,m.lower_position_limit) : l.position_min,
         m.has_position_limit ? std::min(l.position_max,m.upper_position_limit) : l.position_max,
         std::min({m.max_output_torque,l.torque_max,-l.torque_min}),
-        stick_leg_motor(m.name) || m.name=="waistyaw" || parallel};
+        stick_leg_motor(m.name) || m.name=="waistyaw" || parallel,
+        m.name.find("_ankle_parallel_")!=std::string::npos};
     }
     const bool neutral=joy.axes.size()>=3 && std::abs(joy.axes[0])<.15F &&
       std::abs(joy.axes[1])<.15F && std::abs(joy.axes[2])<.15F;
@@ -3658,12 +3728,13 @@ private:
         [](const auto &a,const auto &b){return a.age_ms<b.age_ms;});
       const auto reason="Stick feedback older than 10 ms, oldest=" +
         states[oldest-batch.begin()].name + ", age_ms=" + std::to_string(oldest->age_ms);
-      if (stand_stop_.trip(stick_time_ms(now),batch,neutral)!=StandStop::Action::Inhibit)
+      if (stand_stop_.trip(stick_time_ms(now),batch,neutral,early ? &*early_stop_target_ : nullptr)!=StandStop::Action::Inhibit)
         throw std::runtime_error("outside stationary stop envelope");
       transition_to_mode(Mode::kStickStop,reason + ", policy stopped, awaiting fresh batch",mode);
       return {};
     }
-    if (stand_stop_.step(stick_time_ms(now),batch,!stand_stop_.waiting() || neutral)!=StandStop::Action::Hold)
+    if (stand_stop_.step(stick_time_ms(now),batch,
+          !stand_stop_.waiting() || neutral,quiet_imu,imu.angular_velocity[1])!=StandStop::Action::Hold)
       throw std::runtime_error("Stick stop: missing fresh batch, repeated fault or unsafe hold");
     std::vector<NamedMitCommand> commands;
     commands.reserve(29);
@@ -3671,8 +3742,8 @@ private:
       NamedMitCommand cmd{};
       cmd.name=states[i].name;
       cmd.command.position=static_cast<float>(stand_stop_.position(i));
-      cmd.command.kp=static_cast<float>(batch[i].kp);
-      cmd.command.kd=static_cast<float>(batch[i].kd);
+      cmd.command.kp=static_cast<float>(stand_stop_.kp(i));
+      cmd.command.kd=static_cast<float>(stand_stop_.kd(i));
       commands.push_back(std::move(cmd));
     }
     return commands;
@@ -3778,6 +3849,8 @@ private:
             RCLCPP_WARN(get_logger(), "Stay in fixed: IMU orientation/gyro %s. Check sensor axes offline.",
               imu.alignment == StickImuCheck::Result::Conflict ? "conflict" : "insufficient motion data");
           } else {
+            early_stop_target_.reset();
+            if (timed_stick) early_stop_target_=capture_stop_target(states,SteadyClock::now());
             transition_to_mode(Mode::kDanc, "joystick", Mode::kFixed);
           }
         }
@@ -3864,6 +3937,9 @@ private:
           }
           if (timed_stick && mode == Mode::kDanc) {
             stick_delay_.sent(stick_time_ms(SteadyClock::now()), pending_efforts_);
+          } else if (timed_stick && mode==Mode::kFixed) {
+            last_stick_fixed_=std::move(commands);
+            last_stick_fixed_time_=SteadyClock::now();
           }
         }
       } catch (const std::exception & ex) {
