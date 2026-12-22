@@ -198,6 +198,30 @@ std::vector<CanFrame> SocketCanTransport::receive_available(
   return frames;
 }
 
+std::vector<SocketCanTransport::StampedFrame> SocketCanTransport::receive_available_stamped(
+  const std::chrono::milliseconds first_timeout, const size_t max_frames)
+{
+  using namespace std::chrono;
+  std::vector<StampedFrame> frames;
+  std::lock_guard<std::mutex> lock(io_mutex_);
+  const auto deadline = steady_clock::now() + first_timeout;
+  for (size_t i = 0; i < max_frames; ++i) {
+    const auto remaining = deadline - steady_clock::now();
+    if (first_timeout.count() > 0 && remaining <= steady_clock::duration::zero()) {
+      break;
+    }
+    if (!wait_readable(first_timeout.count() ? ceil<milliseconds>(remaining) : milliseconds(0))) {
+      break;
+    }
+    std::optional<steady_clock::time_point> stamp;
+    const auto frame = read_frame_unlocked(nullptr, &stamp);
+    if (stamp && frame.size) {
+      frames.push_back({frame, *stamp});
+    }
+  }
+  return frames;
+}
+
 bool SocketCanTransport::wait_readable(const std::chrono::milliseconds timeout) const
 {
   struct pollfd pfd {};
@@ -219,11 +243,12 @@ bool SocketCanTransport::wait_readable(const std::chrono::milliseconds timeout) 
 }
 
 CanFrame SocketCanTransport::read_frame_unlocked(
-  const std::chrono::system_clock::time_point * not_before) const
+  const std::chrono::system_clock::time_point * not_before,
+  std::optional<std::chrono::steady_clock::time_point> * rx_stamp) const
 {
   struct canfd_frame native {};
   ssize_t bytes_read;
-  if (not_before) {
+  if (not_before || rx_stamp) {
     alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(timespec))] {};
     struct iovec iov {&native, sizeof(native)};
     struct msghdr msg {};
@@ -233,23 +258,37 @@ CanFrame SocketCanTransport::read_frame_unlocked(
     msg.msg_controllen = sizeof(control);
     bytes_read = ::recvmsg(socket_fd_, &msg, MSG_DONTWAIT);
     if (bytes_read >= 0) {
-      if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
-        return {};
-      }
-      bool fresh = false;
-      for (auto * c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
-          c->cmsg_len >= CMSG_LEN(sizeof(timespec)))
-        {
-          timespec ts {};
-          std::memcpy(&ts, CMSG_DATA(c), sizeof(ts));
-          const auto rx = std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
-          fresh = rx >= not_before->time_since_epoch();
-          break;
+      if (rx_stamp) {
+        const auto rx = detail::kernel_rx_time(msg);
+        if (!rx) {
+          return {};
         }
-      }
-      if (!fresh) {
-        return {};
+        using namespace std::chrono;
+        const auto before = steady_clock::now();
+        const auto wall = duration_cast<nanoseconds>(system_clock::now().time_since_epoch());
+        *rx_stamp = rx_clock_.convert(*rx, before, wall, steady_clock::now());
+        if (!*rx_stamp) {
+          return {};
+        }
+      } else {
+        if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+          return {};
+        }
+        bool fresh = false;
+        for (auto * c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+          if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_TIMESTAMPNS &&
+            c->cmsg_len >= CMSG_LEN(sizeof(timespec)))
+          {
+            timespec ts {};
+            std::memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            const auto rx = std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+            fresh = rx >= not_before->time_since_epoch();
+            break;
+          }
+        }
+        if (!fresh) {
+          return {};
+        }
       }
     }
   } else {

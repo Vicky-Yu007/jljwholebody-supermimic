@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "jljwholebody_hardware/dm_motor_types.hpp"
+#include "jljwholebody_hardware/socketcan_rx_time.hpp"
 
 namespace jljwholebody_hardware::dm_motor
 {
@@ -34,11 +35,21 @@ public:
     std::chrono::milliseconds first_timeout,
     size_t max_frames = 128U);
 
+  struct StampedFrame
+  {
+    CanFrame frame;
+    std::chrono::steady_clock::time_point rx_stamp;
+  };
+  std::vector<StampedFrame> receive_available_stamped(
+    std::chrono::milliseconds first_timeout, size_t max_frames = 128U);
+
 private:
   void send_unlocked(const CanFrame & frame) const;
   bool wait_readable(std::chrono::milliseconds timeout) const;
   CanFrame read_frame_unlocked(
-    const std::chrono::system_clock::time_point * not_before = nullptr) const;
+    const std::chrono::system_clock::time_point * not_before = nullptr,
+    std::optional<std::chrono::steady_clock::time_point> * rx_stamp = nullptr) const;
+  mutable detail::RxClock rx_clock_;
 
   int socket_fd_ {-1};
   std::string interface_name_;

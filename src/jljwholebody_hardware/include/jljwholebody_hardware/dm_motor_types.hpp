@@ -145,7 +145,9 @@ struct MotorState
   float mos_temperature_c {0.0F};
   float rotor_temperature_c {0.0F};
   bool valid {false};
-  std::chrono::steady_clock::time_point stamp {};
+  std::chrono::steady_clock::time_point stamp {};  // Userspace decode time.
+  // Only available from opt-in stamped streaming polls.
+  std::optional<std::chrono::steady_clock::time_point> rx_stamp {};
 };
 
 struct MotorCommandResult

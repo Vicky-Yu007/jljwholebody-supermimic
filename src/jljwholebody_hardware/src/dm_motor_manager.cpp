@@ -249,6 +249,19 @@ bool MotorManager::poll_once(const std::chrono::milliseconds timeout)
   return updated;
 }
 
+bool MotorManager::poll_once_stamped(const std::chrono::milliseconds timeout)
+{
+  bool updated = false;
+  for (const auto & [name, transport] : transports_) {
+    for (const auto & packet : transport->receive_available_stamped(timeout, 128U)) {
+      if (handle_feedback_frame(name, packet.frame, packet.rx_stamp)) {
+        updated = true;
+      }
+    }
+  }
+  return updated;
+}
+
 void MotorManager::load_config(const std::string & path)
 {
   const YAML::Node root = YAML::LoadFile(path);
@@ -456,19 +469,21 @@ std::string MotorManager::feedback_diagnostics(const std::string & name) const
 
 std::optional<MotorManager::FeedbackMatch> MotorManager::handle_feedback_frame(
   const std::string & interface_name,
-  const CanFrame & frame)
+  const CanFrame & frame,
+  std::optional<std::chrono::steady_clock::time_point> rx_stamp)
 {
   if (feedback_counts_.empty()) {
-    return match_feedback_frame(interface_name, frame);
+    return match_feedback_frame(interface_name, frame, rx_stamp);
   }
-  auto match = match_feedback_frame(interface_name, frame);
+  auto match = match_feedback_frame(interface_name, frame, rx_stamp);
   feedback_counts_.at(interface_name).observe(frame, match.has_value());
   return match;
 }
 
 std::optional<MotorManager::FeedbackMatch> MotorManager::match_feedback_frame(
   const std::string & interface_name,
-  const CanFrame & frame)
+  const CanFrame & frame,
+  std::optional<std::chrono::steady_clock::time_point> rx_stamp)
 {
   if (frame.size < 1U) {
     return std::nullopt;
@@ -481,11 +496,20 @@ std::optional<MotorManager::FeedbackMatch> MotorManager::match_feedback_frame(
   }
 
   auto * driver = route_it->second;
-  const auto state = protocol::decode_feedback_frame(frame, driver->config());
+  auto state = protocol::decode_feedback_frame(frame, driver->config());
   if (!state.has_value()) {
     return std::nullopt;
   }
 
+  if (rx_stamp) {
+    const auto & previous = driver->last_state();
+    if (*rx_stamp > state->stamp ||
+      (previous && previous->rx_stamp && *rx_stamp <= *previous->rx_stamp))
+    {
+      return std::nullopt;
+    }
+    state->rx_stamp = rx_stamp;
+  }
   driver->remember_state(*state);
   return FeedbackMatch {driver->config().name, *state};
 }

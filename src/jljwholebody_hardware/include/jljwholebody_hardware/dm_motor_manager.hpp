@@ -58,6 +58,9 @@ public:
   std::vector<MotorState> snapshot_states() const;
   bool poll_once(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
 
+  // Only the stick controller opts into arrival-time measurement.
+  bool poll_once_stamped(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
+
   // Opt in once before polling. Other controllers do not allocate or update counters.
   void enable_feedback_diagnostics();
 
@@ -101,10 +104,12 @@ private:
   const DmMotorDriver * find_driver(const std::string & name) const;
   std::optional<FeedbackMatch> handle_feedback_frame(
     const std::string & interface_name,
-    const CanFrame & frame);
+    const CanFrame & frame,
+    std::optional<std::chrono::steady_clock::time_point> rx_stamp = std::nullopt);
   std::optional<FeedbackMatch> match_feedback_frame(
     const std::string & interface_name,
-    const CanFrame & frame);
+    const CanFrame & frame,
+    std::optional<std::chrono::steady_clock::time_point> rx_stamp = std::nullopt);
   std::string route_key(const std::string & interface_name, uint8_t nibble) const;
   std::vector<MotorCommandResult> send_batch_and_collect(
     const std::vector<std::pair<DmMotorDriver *, CanFrame>> & batch,

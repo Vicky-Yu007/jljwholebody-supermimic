@@ -44,6 +44,8 @@
 #include "jljwholebody_deploy/supermimic_policy.hpp"
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_delay.hpp"
+#include "jljwholebody_deploy/stick_stand_stop.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/stick_imu_check.hpp"
@@ -313,6 +315,7 @@ enum class Mode
   kFixed,
   kLoco,
   kDanc,
+  kStickStop,  // internal only: no startup or joystick entry
 };
 
 enum class PolicyBackend
@@ -332,6 +335,8 @@ std::string to_string(const Mode mode)
       return "loco";
     case Mode::kDanc:
       return "danc";
+    case Mode::kStickStop:
+      return "stick_stop";
     default:
       return "unknown";
   }
@@ -2673,6 +2678,57 @@ private:
     require(gate().find("joy_axis[1]")==0, "axis limit exclusive");
     latest_joy_.axes[1]=0;
     RCLCPP_INFO(get_logger(), "PASS startup diagnostic boundaries");
+    // Exercise the guarded exit with real deployment order, gains and bounds.
+    {
+      auto packet=states;
+      const auto t=SteadyClock::now();
+      std::vector<MotorState> batch;
+      for (const auto &m:motor_configs_) {
+        const auto it=std::find_if(packet.begin(),packet.end(),[&](const auto &s){return s.name==m.name;});
+        require(it!=packet.end(),"motor order for protective stop");
+        batch.push_back(*it);
+        auto &s=batch.back();
+        s.velocity=0.F;
+        s.stamp=t-std::chrono::milliseconds(s.name=="left_wrist_yaw" ? 11 : 1);
+        s.rx_stamp=s.stamp;
+        if (s.name=="left_knee") s.torque=-10.F;
+      }
+      auto joy=latest_joy_;
+      auto imu=latest_imu_;
+      joy.stamp=imu.stamp=t;
+      imu.orientation=tf2::Quaternion(0,0,0,1);
+      const auto stop=[&](auto at) {
+        return stationary_stop(current_mode_.load(),batch,imu,joy,at);
+      };
+      danc_start_time_=t-std::chrono::seconds(2);
+      stick_phase_="walk";
+      rejects([&](){stop(t);},"outside settled standing");
+      danc_frame_=0;
+      stick_phase_="standing";
+      require(stop(t).empty() && current_mode_.load()==Mode::kStickStop,"trip inhibits transmit");
+      const auto next=t+std::chrono::milliseconds(2);
+      for (auto &s:batch) {
+        s.stamp=t+std::chrono::milliseconds(1);
+        s.rx_stamp=s.stamp;
+      }
+      const auto held=stop(next);
+      require(held.size()==29,"complete monitored hold");
+      for (size_t i=0;i<held.size();++i) {
+        const auto &c=held[i].command;
+        require(held[i].name==batch[i].name && c.torque==0.F && c.velocity==0.F &&
+          c.kp>0.F && c.kd>0.F && std::abs(c.kp*(c.position-batch[i].position)-batch[i].torque)<.001,
+          "bounded position support");
+      }
+      joy.axes[1]=-1.F;
+      require(stop(next).size()==29 && current_mode_.load()==Mode::kStickStop,"no restart on push");
+      joy.buttons[0]=joy.buttons[4]=1;
+      rejects([&](){stop(next);},"passive requested");
+      joy.buttons[0]=joy.buttons[4]=0;
+      joy.axes[1]=0.F;
+      rejects([&](){stop(next+std::chrono::milliseconds(10));},"repeated fault");
+      rejects([&](){stop(next);},"repeated fault");
+      RCLCPP_INFO(get_logger(),"PASS latched stick stop, inhibit, hold, manual override, repeated timeout");
+    }
     last_error_message_ = "offline repeated fault";
     last_error_time_ = SteadyClock::now();
     report_fault("offline repeated fault", true);
@@ -3009,7 +3065,11 @@ private:
     next_state.velocities.assign(config_.policy.joint_names.size(), 0.0);
     next_state.efforts.assign(config_.policy.joint_names.size(), 0.0);
     next_state.stamp = SteadyClock::now();
-    if (stick_ && compensate_) next_state.stick_leg_ms = common_leg_ms(states, next_state.stamp);
+    if (stick_ && compensate_) {
+      const auto rx_age = common_leg_ms(states, next_state.stamp);
+      next_state.stick_leg_ms = current_mode_.load() == Mode::kDanc && !config_.danc_shadow_mode ?
+        stick_delay_.prediction_ms(rx_age) : rx_age;
+    }
     next_state.valid = true;
 
     for (const auto & binding : direct_joint_bindings_) {
@@ -3535,6 +3595,89 @@ private:
     return true;
   }
 
+  static double stick_time_ms(SteadyClock::time_point t)
+  {
+    return std::chrono::duration<double,std::milli>(t.time_since_epoch()).count();
+  }
+
+  struct StickFeedbackOverdue : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  using StandStop = jljwholebody_deploy::StickStandStop;
+  StandStop stand_stop_;  // control thread only, never shared with the policy
+
+  // Called after the ordinary 29 motor / IMU / joystick checks. No commands
+  // leave this function on the trip tick, including for the unaffected legs.
+  std::vector<NamedMitCommand> stationary_stop(
+    Mode mode, const std::vector<MotorState> &states, const ImuSnapshot &imu,
+    const JoySnapshot &joy, SteadyClock::time_point now)
+  {
+    const bool trip = mode == Mode::kDanc;
+    if (!stick_ || !compensate_ || config_.danc_shadow_mode ||
+        (!trip && mode != Mode::kStickStop) || states.size()!=29 || motor_configs_.size()!=29 ||
+        !joy.valid || now < joy.stamp || now-joy.stamp > to_steady_duration(config_.loop.joy_timeout_s) ||
+        combo_pressed_passive(joy) || !stick_imu_ready(imu,now)) {
+      throw std::runtime_error("Stick stop: invalid input, passive requested or unstable IMU");
+    }
+    {
+      std::lock_guard<std::mutex> lock(state_mutex_);
+      if (current_mode_.load()!=mode || !current_joint_state_.valid ||
+          (trip && (danc_frame_!=0 || danc_complete_ ||
+           (std::string_view(stick_phase_)!="standing" && std::string_view(stick_phase_)!="ready") ||
+           now-danc_start_time_ < to_steady_duration(config_.danc_takeover_duration_s)))) {
+        throw std::runtime_error("Stick timeout outside settled standing");
+      }
+    }
+    // MotorManager builds configs_ and motor_order_ in the same loop.
+    // snapshot_states() follows motor_order_; never pair a different ordering.
+    StandStop::Batch batch{};
+    for (size_t i=0; i<states.size(); ++i) {
+      const auto &m=motor_configs_[i];
+      const auto &s=states[i];
+      if (s.name!=m.name || !s.rx_stamp || *s.rx_stamp>now || !s.valid ||
+          s.status!=jljwholebody_hardware::dm_motor::MotorStatus::kEnabled)
+        throw std::runtime_error("Stick stop: invalid motor " + m.name);
+      const bool parallel=m.name.find("_ankle_parallel_")!=std::string::npos ||
+        m.name=="waist_motor1" || m.name=="waist_motor2";
+      const auto &g=config_.fixed_gains;
+      const auto [kp,kd]=resolve_motor_gains(g,m.name,
+        parallel ? g.ankle_kp : g.direct_kp, parallel ? g.ankle_kd : g.direct_kd,
+        m.default_kp,m.default_kd);
+      const auto &l=m.limits;
+      batch[i]={stick_time_ms(now)-stick_time_ms(std::min(s.stamp,*s.rx_stamp)),
+        s.position,s.velocity,s.torque,kp,kd,
+        m.has_position_limit ? std::max(l.position_min,m.lower_position_limit) : l.position_min,
+        m.has_position_limit ? std::min(l.position_max,m.upper_position_limit) : l.position_max,
+        std::min({m.max_output_torque,l.torque_max,-l.torque_min}),
+        stick_leg_motor(m.name) || m.name=="waistyaw" || parallel};
+    }
+    const bool neutral=joy.axes.size()>=3 && std::abs(joy.axes[0])<.15F &&
+      std::abs(joy.axes[1])<.15F && std::abs(joy.axes[2])<.15F;
+    if (trip) {
+      const auto oldest=std::max_element(batch.begin(),batch.end(),
+        [](const auto &a,const auto &b){return a.age_ms<b.age_ms;});
+      const auto reason="Stick feedback older than 10 ms, oldest=" +
+        states[oldest-batch.begin()].name + ", age_ms=" + std::to_string(oldest->age_ms);
+      if (stand_stop_.trip(stick_time_ms(now),batch,neutral)!=StandStop::Action::Inhibit)
+        throw std::runtime_error("outside stationary stop envelope");
+      transition_to_mode(Mode::kStickStop,reason + ", policy stopped, awaiting fresh batch",mode);
+      return {};
+    }
+    if (stand_stop_.step(stick_time_ms(now),batch,!stand_stop_.waiting() || neutral)!=StandStop::Action::Hold)
+      throw std::runtime_error("Stick stop: missing fresh batch, repeated fault or unsafe hold");
+    std::vector<NamedMitCommand> commands;
+    commands.reserve(29);
+    for (size_t i=0; i<states.size(); ++i) {
+      NamedMitCommand cmd{};
+      cmd.name=states[i].name;
+      cmd.command.position=static_cast<float>(stand_stop_.position(i));
+      cmd.command.kp=static_cast<float>(batch[i].kp);
+      cmd.command.kd=static_cast<float>(batch[i].kd);
+      commands.push_back(std::move(cmd));
+    }
+    return commands;
+  }
+
   void control_loop()
   {
     if (!configure_realtime_thread(
@@ -3557,12 +3700,28 @@ private:
       const auto loop_start = SteadyClock::now();
       std::size_t fresh_feedback_count = 0U;
       try {
-        (void)motor_manager_->poll_once(std::chrono::milliseconds(0));
-        const auto states = motor_manager_->snapshot_states();
+        // Collect host receive stamps during fixed, before the switch. Leave the
+        // legacy walk and non-stick polling paths alone, including fresh counters.
+        const auto poll_mode = current_mode_.load();
+        const bool timed_stick = stick_ && compensate_ && !config_.danc_shadow_mode &&
+          (poll_mode == Mode::kFixed || poll_mode == Mode::kDanc || poll_mode == Mode::kStickStop);
+        if (timed_stick) {
+          (void)motor_manager_->poll_once_stamped(std::chrono::milliseconds(0));
+        } else {
+          (void)motor_manager_->poll_once(std::chrono::milliseconds(0));
+        }
+        auto states = motor_manager_->snapshot_states();
         const auto snapshot_time = SteadyClock::now();
         if (stick_) poll_history.observe(loop_start, snapshot_time);
         fresh_feedback_count = count_fresh_feedback(states, loop_start);
         warn_if_feedback_freshness_collapsed(states, loop_start, fresh_feedback_count);
+        if (timed_stick) {
+          // Only the local control snapshot changes. Never replace an old
+          // arrival with the later time at which its payload was decoded.
+          for (auto &state : states) {
+            if (state.rx_stamp) state.stamp = std::min(state.stamp, *state.rx_stamp);
+          }
+        }
         if (!states.empty()) {
           (void)update_logical_state(states, false);
         }
@@ -3588,7 +3747,10 @@ private:
           imu = latest_imu_;
         }
 
-        if (passive_combo && !last_passive_combo) {
+        if (poll_mode == Mode::kStickStop) {
+          // No policy, fixed or walk selection while the stop is latched.
+          if (passive_combo) transition_to_mode(Mode::kPassive,"joystick");
+        } else if (passive_combo && !last_passive_combo) {
           transition_to_mode(Mode::kPassive, "joystick");
         } else if (fixed_combo && !last_fixed_combo) {
           transition_to_mode(Mode::kFixed, "joystick");
@@ -3637,7 +3799,14 @@ private:
         last_recording_start_pressed = recording_start_pressed;
         last_recording_stop_pressed = recording_stop_pressed;
 
-        if (mode == Mode::kLoco || mode == Mode::kDanc) {
+        if (mode == Mode::kDanc && stick_ && compensate_ && !config_.danc_shadow_mode) {
+          for (const auto &state : states) {
+            if (!state.rx_stamp) {
+              throw std::runtime_error("Missing stick CAN receive timestamp: " + state.name);
+            }
+          }
+        }
+        if (mode == Mode::kLoco || mode == Mode::kDanc || mode == Mode::kStickStop) {
           validate_policy_safety(mode, states, imu);
         }
         if (mode == Mode::kDanc) {
@@ -3660,15 +3829,41 @@ private:
             mode = current_mode_.load();
           }
         }
-        const auto commands = build_commands_for_mode(mode, states, &imu, snapshot_time);
-        maybe_record_tracking_sample(mode, loop_start, imu);
-        if (mode == current_mode_.load()) {
+        const bool stick_watchdog=timed_stick && (mode==Mode::kDanc || mode==Mode::kStickStop);
+        std::vector<NamedMitCommand> commands;
+        try {
+          commands = mode==Mode::kStickStop ?
+            stationary_stop(mode,states,imu,joy,SteadyClock::now()) :
+            build_commands_for_mode(mode, states, &imu, snapshot_time);
+          maybe_record_tracking_sample(mode, loop_start, imu);
+          if (stick_watchdog) {
+            const auto now=SteadyClock::now();
+            for (const auto &s:states) {
+              if (now-s.stamp > std::chrono::milliseconds(10))
+                throw StickFeedbackOverdue("Stick feedback older than 10 ms before TX: "+s.name);
+            }
+          }
+        } catch (const StickFeedbackOverdue &overdue) {
+          // Treat expiration during command construction exactly like expiration
+          // at the snapshot. Discard the entire command, never send a late batch.
+          if (!stick_watchdog || mode!=Mode::kDanc) throw;
+          commands.clear();
+          try {
+            (void)stationary_stop(mode,states,imu,joy,SteadyClock::now());
+          } catch (const std::exception &failure) {
+            throw std::runtime_error(std::string(overdue.what()) + ", " + failure.what());
+          }
+        }
+        if (mode == current_mode_.load() && !commands.empty()) {
           if (config_.loop.command_timeout_ms == 0) {
             motor_manager_->transmit_group_mit_fast(commands);
           } else {
             (void)motor_manager_->transmit_group_mit(
               commands,
               std::chrono::milliseconds(config_.loop.command_timeout_ms));
+          }
+          if (timed_stick && mode == Mode::kDanc) {
+            stick_delay_.sent(stick_time_ms(SteadyClock::now()), pending_efforts_);
           }
         }
       } catch (const std::exception & ex) {
@@ -4401,6 +4596,7 @@ private:
         oss << " stick_phase=" << stick_phase << " stick_gate=" << stick_gate
             << " stick_pitch_bias_deg=" << stick_bias_deg
             << " stick_feedback_ms=" << stick_feedback_ms_.load()
+            << " stick_estimated_extra_ms=" << stick_extra_ms_.load()
             << " imu_callback_to_target_max_ms=" << imu_ms
             << " state_update_to_target_max_ms=" << state_ms;
       }
@@ -4513,7 +4709,14 @@ private:
   {
     if (mode != Mode::kFixed) stand_damping_.reset();
     const bool danc_driving = mode == Mode::kDanc && !config_.danc_shadow_mode;
-    if (!danc_driving) feedback_.reset();
+    if (!danc_driving) {
+      feedback_.reset();
+      if (stick_ && compensate_ && last_feedback_generation_ != 0) {
+        stick_delay_.reset();
+        stick_extra_ms_.store(0.);
+        last_feedback_generation_ = 0;
+      }
+    }
     uint64_t feedback_generation=0;
     const bool fixed_position_mode = mode == Mode::kFixed ||
       (mode == Mode::kDanc && config_.danc_shadow_mode);
@@ -4643,6 +4846,8 @@ private:
           pd_state.velocities.size()!=29) throw std::runtime_error("Invalid feedback state");
       if (feedback_generation != last_feedback_generation_) {
         feedback_.reset();
+        stick_delay_.reset();
+        stick_extra_ms_.store(0.);
         last_feedback_generation_=feedback_generation;
       }
       const auto now=SteadyClock::now();
@@ -4664,7 +4869,7 @@ private:
         }
       }
       if (age>0.010) {
-        throw std::runtime_error("Stick feedback older than 10 ms, oldest=" +
+        throw StickFeedbackOverdue("Stick feedback older than 10 ms, oldest=" +
           oldest->name + ", age_ms=" + std::to_string(1000.*age) +
           ", bus=" + oldest->interface_name +
           ", at_snapshot_ms=" + std::to_string(
@@ -4677,20 +4882,19 @@ private:
       // Convert hardware order into policy order only after the all-motor
       // watchdog. A delayed arm must not advance a fresh knee or ankle.
       using Feedback = jljwholebody_deploy::StickFeedback;
-      Feedback::Ticks hardware_age{}, policy_age{};
-      hardware_age.fill(6U);  // Unmapped joints are invalid, never fresh.
-      auto ticks_for = [&](const std::string &name) {
+      Feedback::Vector hardware_age{}, policy_age{}, measured_effort{};
+      hardware_age.fill(-1.);  // Unmapped joints are invalid, never fresh.
+      auto ms_for = [&](const std::string &name) {
         const auto it=state_lookup.find(name);
         if (it==state_lookup.end()) throw std::runtime_error("Missing motor feedback: " + name);
-        const double seconds=std::chrono::duration<double>(now-it->second->stamp).count();
-        return static_cast<unsigned>(std::lround(seconds/.002));
+        return std::chrono::duration<double,std::milli>(now-it->second->stamp).count();
       };
       for (const auto &b : direct_joint_bindings_) {
-        hardware_age.at(b.joint_index)=ticks_for(b.motor_name);
+        hardware_age.at(b.joint_index)=ms_for(b.motor_name);
       }
       for (const auto &b : parallel_bindings_) {
         // Both coordinates were reconstructed from the same motor pair.
-        const auto pair_age=std::max(ticks_for(b.motor_1_name), ticks_for(b.motor_2_name));
+        const auto pair_age=std::max(ms_for(b.motor_1_name), ms_for(b.motor_2_name));
         hardware_age.at(b.pitch_joint_index)=hardware_age.at(b.roll_joint_index)=pair_age;
       }
       Feedback::Vector q{},v{};
@@ -4698,10 +4902,14 @@ private:
         auto j=feedback_index_[i];
         double sign=danc_policy_->hardware_joint(j).direction;
         policy_age[i]=hardware_age.at(j);
+        measured_effort[i]=sign*logical_state.efforts.at(j);
         q[i]=sign*pd_state.positions[j];
         v[i]=sign*pd_state.velocities[j];
       }
-      feedback_.correct(q.data(),v.data(),policy_age,
+      // Raw all-axis safety checks above precede the bounded estimator.
+      const auto ticks = stick_delay_.observe(stick_time_ms(now), policy_age, measured_effort);
+      stick_extra_ms_.store(stick_delay_.extra_ms());
+      feedback_.correct(q.data(),v.data(),ticks,
         danc_policy_->hardware_joint(feedback_index_[5]).kd);
       for (size_t i=0;i<29;++i) {
         auto j=feedback_index_[i];
@@ -4931,6 +5139,7 @@ private:
           efforts[i]=danc_policy_->hardware_joint(j).direction*commanded_logical_torques[j];
         }
         feedback_.record(efforts.data());
+        pending_efforts_=efforts;
       }
       latest_commanded_targets_ = std::move(commanded_logical_targets);
       latest_commanded_velocities_ = std::move(commanded_logical_velocities);
@@ -4995,6 +5204,8 @@ private:
     switch (mode) {
       case Mode::kPassive:
         return config_.passive_gains;
+      case Mode::kStickStop:
+        throw std::logic_error("Stick stop requires dedicated motor-space references");
       case Mode::kFixed:
       case Mode::kDanc:
         return config_.fixed_gains;
@@ -6151,6 +6362,15 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
         danc_complete_ = false;
         ++danc_generation_;
       }
+      if (next_mode==Mode::kStickStop) {
+        ++danc_generation_;
+        stick_phase_="policy_stopped";
+        stick_gate_="can_timeout";
+        // No policy targets are being issued in this motor-space stop.
+        latest_commanded_targets_.clear();
+        latest_commanded_velocities_.clear();
+        latest_commanded_torques_.clear();
+      }
       current_mode_.store(next_mode);
     }
     if (previous_mode == Mode::kLoco) {
@@ -6337,6 +6557,10 @@ for(const el of [metric,jointA,jointB,actualBox,targetBox])el.addEventListener('
   const char *stick_gate_ {"none"};
   double stick_bias_deg_ {0.};
   std::atomic<double> stick_feedback_ms_ {0.};
+  std::atomic<double> stick_extra_ms_ {0.};
+  // Only the control thread accesses the estimator and the outgoing batch.
+  jljwholebody_deploy::StickDelay stick_delay_;
+  jljwholebody_deploy::StickDelay::Vector pending_efforts_{};
   double stick_imu_ms_ {0.0}, stick_state_ms_ {0.0};
   bool danc_complete_ {false};
   bool compensate_{false};

@@ -10,8 +10,15 @@
 namespace dm = jljwholebody_hardware::dm_motor;
 static std::unordered_map<std::string, std::vector<dm::CanFrame>> incoming;
 
+static std::unordered_map<std::string, std::vector<dm::SocketCanTransport::StampedFrame>> timed;
+
 namespace jljwholebody_hardware::dm_motor
 {
+std::vector<SocketCanTransport::StampedFrame> SocketCanTransport::receive_available_stamped(
+  std::chrono::milliseconds, size_t)
+{
+  return std::exchange(timed[interface_name_], {});
+}
 SocketCanTransport::SocketCanTransport(const std::string & name)
 : interface_name_(name) {}
 SocketCanTransport::~SocketCanTransport() = default;
@@ -122,6 +129,21 @@ int main(int argc, char ** argv)
   check(std::any_of(recovered.begin(), recovered.end(), [&](const auto & s) {
       return s.name == first.name && s.status == dm::MotorStatus::kOverCurrent;
     }), "fault status must remain intact");
+  using namespace std::chrono;
+  const auto rx = steady_clock::now()-milliseconds(12);
+  check(!first.rx_stamp, "untimed poll must preserve original path");
+  timed["vcan0"]={{ok,rx}};
+  check(manager.poll_once_stamped(milliseconds(0)), "timestamped feedback");
+  const auto get = [&]() {
+    for (const auto &m : manager.snapshot_states()) if (m.name==first.name) return m;
+    throw std::runtime_error("lost shoulder sample");
+  };
+  const auto packet=get();
+  check(packet.rx_stamp==rx && packet.stamp-rx>=milliseconds(12) &&
+        packet.status==dm::MotorStatus::kOverCurrent, "queued frame must retain fault and age");
+  timed["vcan0"]={{ok,rx},{ok,rx-milliseconds(2)},{ok,rx+seconds(30)}};
+  check(!manager.poll_once_stamped(milliseconds(0)) && get().stamp==packet.stamp,
+    "duplicate, reordered or future timestamps must not refresh feedback");
   std::cout << "PASS feedback diagnostics: silent ID, same-bus peers, cross-bus ID, invalid frames, "
     "unchanged stale timestamps, decoded fault. Synthetic frames only.\n";
 }

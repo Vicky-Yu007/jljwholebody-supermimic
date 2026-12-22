@@ -1,6 +1,8 @@
+#include "jljwholebody_deploy/stick_stand_stop.hpp"
 #include "jljwholebody_deploy/stick_imu_observation.hpp"
 #include "jljwholebody_deploy/stick.hpp"
 #include "jljwholebody_deploy/stick_feedback.hpp"
+#include "jljwholebody_deploy/stick_delay.hpp"
 #include "jljwholebody_deploy/stick_compliance.hpp"
 #include "jljwholebody_deploy/stick_takeover.hpp"
 #include "jljwholebody_deploy/stick_imu_check.hpp"
@@ -45,6 +47,35 @@ static void check_imu_alignment() {
   assert(run(1.,-1.,.01)==Result::Conflict);
   assert(run(1.,5.,.01)==Result::Conflict);
   assert(run(0.,1.,.01)==Result::Insufficient);
+
+  // Weak, coherent motion with a gyro offset larger than the roll signal.
+  // The high-frequency tail has exactly zero integral over each 60 ms:
+  // its native-sample correlation alone cannot renew old motion evidence.
+  auto biased=[](double sx, double sy, int motion_end, int end, bool gap=false) {
+    Check check;
+    auto result=Result::Insufficient;
+    for (int i=0;i<=end;++i) {
+      const double t=.002*i;
+      const bool quiet=i>=motion_end;
+      const double k=quiet ? 6.283185307179586/.06 : 6.283185307179586;
+      const double a=quiet ? 1.e-5 : 2.e-4;
+      const double x=a*std::sin(k*t), y=a*std::sin(2.*k*t);
+      const double z=-std::sqrt(1.-x*x-y*y);
+      Check::Gravity g{float(x),float(y),float(z)};
+      Check::Gyro w{sy*2.*k*a*std::cos(2.*k*t)/z-.004,
+                    -sx*k*a*std::cos(k*t)/z+.004,0.};
+      const auto stamp=1000000000LL+i*2000000LL+(gap && i>=end-10 ? 12000000LL : 0LL);
+      result=check.sample(stamp,g,w);
+    }
+    return result;
+  };
+  assert(biased(1.,1.,1000,900)==Result::Consistent);
+  assert(biased(1.,1.,1000,900,true)==Result::Insufficient);
+  assert(biased(-1.,1.,1000,900)!=Result::Consistent);
+  assert(biased(1.,-1.,1000,900)!=Result::Consistent);
+  assert(biased(1.,5.,1000,900)!=Result::Consistent);
+  assert(biased(1.,1.,0,2500)!=Result::Consistent);
+  assert(biased(1.,1.,1000,4000)!=Result::Consistent);
 }
 
 static void check_paired_imu() {
@@ -342,7 +373,90 @@ static void check_effort() {
   }
 }
 
+static void check_delay() {
+  using Delay=jljwholebody_deploy::StickDelay;
+  Delay d;
+  Delay::Vector age{}, measured{}, sent{};
+  const auto signal=[](double n,unsigned j) {
+    return 3.*std::sin(.41*n+.24*j)+std::cos(.9*n+.07*j);
+  };
+  // Different measurement noise on independent axes. One leg alone cannot
+  // advance both legs. Arms, stale or otherwise, never become timing inputs.
+  for (int side : {0,1,2}) {
+    d.reset();
+    for (int n=0;n<140;++n) {
+      for (unsigned j=0;j<29;++j) {
+        sent[j]=signal(n,j);
+        measured[j]=(side==0 || (side==1 && j>=6)) ? 0. :
+          signal(n-5,j)+.04*std::cos(j+.8*n);
+      }
+      const auto ticks=d.observe(1000.+2.*n,age,measured);
+      assert(ticks[17]==0 && ticks[14]==0);
+      if (side<2) assert(d.extra_ms()==0.);
+      d.sent(1000.+2.*n,sent);
+    }
+  }
+  assert(d.extra_ms()>=7. && d.extra_ms()<=8.);
+  age[17]=10.001;
+  bool rejected=false;
+  try { d.observe(1280.,age,measured); } catch(const std::runtime_error &) {rejected=true;}
+  assert(rejected);
+  age[17]=10.;
+  assert(d.observe(1280.,age,measured)[17]==5);
+  d.reset();
+  assert(d.extra_ms()==0.);
+}
+
+static void check_stand_stop() {
+  using Stop=jljwholebody_deploy::StickStandStop;
+  using Action=Stop::Action;
+  Stop stop;
+  Stop::Batch x{};
+  auto fresh=[&]() {
+    for (size_t i=0;i<x.size();++i)
+      x[i]={1.,0.,0.,0.,400.,2.,-1.,1.,40.,i<15};
+  };
+  auto trip=[&]() {
+    fresh();
+    x[19].age_ms=10.44;
+    assert(stop.trip(100.,x,true)==Action::Inhibit);
+  };
+  trip();
+  // The missing arm alone replied. All other packets predate the trip.
+  for (auto &m:x) m.age_ms+=2.;
+  x[19].age_ms=.25;
+  assert(stop.step(102.,x,true)==Action::Passive);
+  fresh();
+  assert(stop.step(104.,x,true)==Action::Passive);
+  trip(); assert(stop.step(102.,x,true)==Action::Passive);  // persistent loss
+  trip(); fresh(); assert(stop.step(105.,x,true)==Action::Passive);
+  trip(); fresh(); assert(stop.step(102.,x,false)==Action::Passive);
+  trip(); fresh(); x[6].effort=28.;
+  assert(stop.step(102.,x,true)==Action::Passive);
+  trip(); fresh(); x[6].q=.99; x[6].effort=12.;
+  assert(stop.step(102.,x,true)==Action::Passive);
+  trip(); fresh(); x[6].effort=-12.;
+  assert(stop.step(102.,x,true)==Action::Hold);
+  assert(std::abs(stop.position(6)+.03)<1.e-9);
+  x[6].q=.01;
+  assert(stop.step(104.,x,true)==Action::Hold);
+  assert(std::abs(stop.position(6)+.03)<1.e-9);
+  x[6].age_ms=10.01;
+  assert(stop.step(106.,x,true)==Action::Passive);
+  for (size_t i=0;i<29;++i) {
+    fresh(); x[i].age_ms=11.;
+    assert(stop.trip(100.,x,false)==Action::Passive);
+    if (i<15) assert(stop.trip(100.,x,true)==Action::Passive);
+    x[(i+1)%29].age_ms=11.;
+    assert(stop.trip(100.,x,true)==Action::Passive);
+    fresh(); x[i].age_ms=13.;
+    assert(stop.trip(100.,x,true)==Action::Passive);
+  }
+}
+
 int main(int argc,char **argv) {
+  check_stand_stop();
+  check_delay();
   assert(argc==2);
   auto p=YAML::LoadFile(argv[1]);
   check_takeover();
