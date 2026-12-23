@@ -58,6 +58,7 @@ public:
     predicted_={};
     if (count_ != ring_.size()) return Result::Insufficient;
     result_=Result::Consistent;
+    bool strong=true;
     for (unsigned i=0;i<2;++i) {
       Moments direct{}, last_200ms{};
       for (unsigned j=0;j<count_;++j) {
@@ -65,19 +66,27 @@ public:
         direct.add(block.a,block.p);
         if (j>=count_-10) last_200ms.add(block.a,block.p);
       }
+      // A quiet axis may use recent two-axis evidence only while new
+      // 20 ms increments and high-rate measurements still agree.
       if (!direct.has_motion()) {
-        result_=Result::Insufficient;
+        strong=false;
+        if (!confirmed_ns_ || ns-confirmed_ns_>3500000000LL || !native_ok_ ||
+            !direct.matches(1.e-4, .90) || !last_200ms.matches(5.e-5,.85) ||
+            2.*direct.ap<=.9*(direct.aa+direct.pp))
+          result_=Result::Insufficient;
         continue;
       }
       // Strong recent reversal overrides even an earlier, larger motion.
       if (-2.*last_200ms.ap>.8*(last_200ms.aa+last_200ms.pp))
-        return result_=Result::Conflict;
+        { confirmed_ns_=0; return result_=Result::Conflict; }
       if (2.*direct.ap>.8*(direct.aa+direct.pp)) continue;
       // Even when DC drift dominates, the 20 ms changes must still covary.
       if (!(recent_ && ns-evidence_ns_<=3500000000LL &&
             direct.ap>direct.a*direct.p/direct.n))
-        return result_=Result::Conflict;
+        { confirmed_ns_=0; return result_=Result::Conflict; }
     }
+    if (result_==Result::Consistent && strong) confirmed_ns_=ns;
+    if (result_==Result::Conflict) confirmed_ns_=0;
     return result_;
   }
 private:
@@ -106,11 +115,11 @@ private:
     bool has_motion() const {
       return n>0. && aa>=n*floor*floor && pp>=n*floor*floor;
     }
-    bool matches() const {
+    bool matches(double minimum=floor, double score=.8) const {
       // Do not explain away an arbitrary mismatch as a DC sensor bias.
       if (!(n>0. && std::abs(a-p)<=.01*n)) return false;
       double x=aa-a*a/n, y=pp-p*p/n, z=ap-a*p/n;
-      return x>=n*floor*floor && y>=n*floor*floor && 2.*z>.8*(x+y);
+      return x>=n*minimum*minimum && y>=n*minimum*minimum && 2.*z>score*(x+y);
     }
   };
   using Pair=std::array<Moments,2>;
@@ -125,7 +134,8 @@ private:
   Gravity previous_{};
   std::int64_t block_start_=0, evidence_ns_=0;
   unsigned index_=0, size_=0;
-  bool recent_=false;
+  bool recent_=false, native_ok_=false;
+  std::int64_t confirmed_ns_=0;
 
   void observe(std::int64_t ns,const Gravity &g,const Rate &rate) {
     if (!block_start_) {
@@ -171,6 +181,7 @@ private:
     }
     auto both=[](const Pair &v) {return v[0].matches() && v[1].matches();};
     if (both(motion)) evidence_ns_=ns;
+    native_ok_=both(current) && both(latest);
     recent_=evidence_ns_ && both(current) && both(latest);
   }
   struct Products { double a, p; };

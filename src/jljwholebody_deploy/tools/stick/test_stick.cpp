@@ -76,6 +76,31 @@ static void check_imu_alignment() {
   assert(biased(1.,5.,1000,900)!=Result::Consistent);
   assert(biased(1.,1.,0,2500)!=Result::Consistent);
   assert(biased(1.,1.,1000,4000)!=Result::Consistent);
+  // Quiet roll after verified motion. The 50 Hz ripple cancels over
+  // 20 ms, so only the smaller 5 Hz component remains in that window.
+  auto quiet_roll=[](bool warm, int end, int sign, bool gap) {
+    Check check;
+    auto result=Result::Insufficient;
+    const double k=2.*std::acos(-1.)*5.;
+    for (int i=0;i<=end;++i) {
+      const double t=.001*i;
+      const double a=warm && i<1500 ? .0001 : .000007;
+      const double x=.001*std::sin(k*t);
+      const double y=a*std::sin(k*t)+.000001*std::sin(10*k*t);
+      const double z=-std::sqrt(1.-x*x-y*y);
+      const double dy=k*(a*std::cos(k*t)+.00001*std::cos(10*k*t));
+      const auto ns=1000000000LL+i*1000000LL+(gap && i>=end-10 ? 15000000LL : 0LL);
+      result=check.sample(ns,{float(x),float(y),float(z)},
+                          {(i>=1500 ? sign : 1)*dy/z,-.001*k*std::cos(k*t)/z,0.});
+    }
+    return result;
+  };
+  assert(quiet_roll(true,3000,1,false)==Result::Consistent);
+  assert(quiet_roll(false,3000,1,false)!=Result::Consistent);
+  assert(quiet_roll(true,3000,-1,false)!=Result::Consistent);
+  assert(quiet_roll(true,3000,0,false)!=Result::Consistent);
+  assert(quiet_roll(true,3000,1,true)!=Result::Consistent);
+  assert(quiet_roll(true,6500,1,false)!=Result::Consistent);
 }
 
 static void check_paired_imu() {
