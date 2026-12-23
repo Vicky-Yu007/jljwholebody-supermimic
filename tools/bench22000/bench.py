@@ -168,7 +168,7 @@ def guard():
     require(not conflicts, "存在其他设备或控制进程，请先按现场流程退出 " + str(conflicts))
 
 
-def imu_round(out, axis, pose, device):
+def imu_round(out, axis, pose, device, *, free=False):
     guard()
     require(imu_device() == device, "IMU 设备发生变化，停止采集")
     d = out / axis
@@ -193,11 +193,15 @@ def imu_round(out, axis, pose, device):
         "--norc",
         "--noprofile",
         "-c",
-        'source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -Bsu "$1"',
+        'source /opt/ros/humble/setup.bash && exec /usr/bin/python3 -Bsu "$@"',
         "imu-monitor",
         str(HERE / "observe_imu.py"),
     ]
-    print("准备采集，保持中立，等屏幕提示再动。", flush=True)
+    if free:
+        cmd.append("--free")
+        print("先保持中立，看到开始提示后再动。", flush=True)
+    else:
+        print("准备采集，保持中立，等屏幕提示再动。", flush=True)
     prompts = {
         1: "保持中立",
         2: "现在缓慢" + pose + "约 3°",
@@ -206,6 +210,8 @@ def imu_round(out, axis, pose, device):
         8: "保持中立",
         10: "本轮采集结束",
     }
+    if free:
+        prompts = {1: "开始自由动作，缓慢"+pose+"约 3°，停稳后回到原位，保持至采集结束。"}
     with (d / "raw.log").open("w") as log:
         p = sp.Popen(cmd, cwd=ROOT, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, bufsize=1)
         try:
@@ -235,6 +241,11 @@ def imu_round(out, axis, pose, device):
         "串口数据或驱动统计异常，检查 " + str(paths[0].parent / "driver.log"),
     )
     with paths[0].open() as f:
+        if free:
+            from free_imu import assess
+            data = list(csv.DictReader(f))
+            require(len(data)>=27000 and 29.5 < (int(data[-1]["source_ns"])-int(data[0]["source_ns"]))*1e-9 < 30.5, "自由采集不完整")
+            return assess(data, axis)
         return imu_data(list(csv.DictReader(f)), axis)
 
 
@@ -739,6 +750,32 @@ def lab():
         return 0 if success else 2
 
 
+def free_mode():
+    require(os.geteuid()!=0 and sys.stdin.isatty(), "普通用户在终端运行")
+    os.umask(0o077)
+    check_build()
+    BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        lock_file(stack, BASE / "bench22000.lock")
+        guard()
+        device=imu_device()
+        out=Path(tempfile.mkdtemp(dir=BASE,prefix=time.strftime("imu_free_%Y%m%d_%H%M%S_")))
+        print("只采集 IMU，每轮 30 秒。结果目录",out)
+        print("先退出控制器，物理隔离电机动力，独立支撑并由现场人员监护。仅用可控工装调整，勿徒手推晃。")
+        ok=True
+        with (out/"summary.txt").open("x") as log:
+            for axis,pose in [("pitch","前倾"),("roll","向机器人自身右侧倾")]:
+                ans=input(pose+"，确认安全且中立后回车，s 跳过，其他输入退出 > ").strip()
+                if ans not in ("","s"):
+                    return 2
+                result="跳过" if ans else imu_round(out,axis,pose,device,free=True)
+                print(pose,result)
+                print(pose,result,file=log,flush=True)
+                ok &= result.startswith("方向一致")
+        print("仅检查方向，不代表可使能。")
+        return 0 if ok else 2
+
+
 def main():
     if sys.argv[1:] == ["--self-test"]:
         import unittest
@@ -753,8 +790,12 @@ def main():
         return 0
     if len(sys.argv) == 3 and sys.argv[1] == "--analyze-log":
         return analyze(sys.argv[2], BASE)
+    if sys.argv[1:] == ["--free-imu"]:
+        signal.signal(signal.SIGHUP, lambda *_: sys.exit(2))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(2))
+        return free_mode()
     if len(sys.argv) != 1:
-        print("用法  bash tools/check22000.sh [--self-test | --check-build | --analyze-log 文件或latest]")
+        print("用法  bash tools/check22000.sh [--free-imu | --self-test | --check-build | --analyze-log 文件或latest]")
         return 2
 
     def stop(*args):

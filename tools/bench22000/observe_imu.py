@@ -98,7 +98,7 @@ with open(out / "driver.log", "w") as log:
         if not rows:
             sys.exit("未收到 IMU 数据，请核对 " + str(out / "driver.log"))
         t0 = rows[0][0]
-        for sec in range(1, 11):
+        for sec in range(1, 31 if sys.argv[1:] == ["--free"] else 11):
             while time.monotonic() < t0 + sec and p.poll() is None:
                 rclpy.spin_once(n, timeout_sec=0.02)
             batch = [row for row in rows if t0 + sec - 1 <= row[0] < t0 + sec]

@@ -2415,6 +2415,36 @@ private:
 
   // Only called in the short-lived validation process. Exercise the real command
   // builder with a stationary synthetic robot, without constructing any CAN driver.
+  // Admission only. Keep the independent 10 ms in-flight and pre-TX guards.
+  struct StickAdmission {
+    std::optional<SteadyClock::time_point> since, previous;
+    std::string reason;
+    bool observe(const std::vector<MotorState> & states, SteadyClock::time_point now,
+                 bool solved) {
+      const auto limit = std::chrono::milliseconds(10);
+      if (!previous || now <= *previous || now - *previous > limit) since.reset();
+      previous = now;
+      auto reject = [&](std::string why) {
+        since.reset();
+        reason = std::move(why);
+        return false;
+      };
+      if (states.size() != 29) return reject("incomplete motor snapshot");
+      for (const auto & s : states) {
+        if (!s.valid || !s.rx_stamp || s.stamp > now || *s.rx_stamp > now ||
+            now - std::min(s.stamp, *s.rx_stamp) > limit ||
+            s.status != jljwholebody_hardware::dm_motor::MotorStatus::kEnabled ||
+            !std::isfinite(s.position) || !std::isfinite(s.velocity) || !std::isfinite(s.torque))
+          return reject("invalid or stale feedback: " + s.name);
+      }
+      if (!solved) return reject("logical joint state unavailable");
+      if (!since) since = now;
+      if (now - *since < std::chrono::milliseconds(500)) return false;
+      reason.clear();
+      return true;
+    }
+  };
+
   void validate_stick_commands()
   {
     if (motor_manager_ || !get_parameter("validate_config_only").as_bool()) {
@@ -2493,6 +2523,33 @@ private:
           motor.stamp=stamp-std::chrono::milliseconds(7);
       }
       require(std::abs(common_leg_ms(batch,stamp)-7.)<1.e-6, "freshest leg in snapshot");
+    }
+    {
+      StickAdmission gate;
+      auto batch=states;
+      auto now=SteadyClock::now();
+      auto tick=[&](int age) {
+        now+=std::chrono::milliseconds(2);
+        for (auto &s:batch) {
+          s.stamp=now;
+          s.rx_stamp=now-std::chrono::milliseconds(s.name=="left_shoulder_yaw"?age:1);
+        }
+        return gate.observe(batch,now,true);
+      };
+      for(int i=0;i<250;++i) require(!tick(2),"admission warmup");
+      require(tick(10),"continuous 500 ms feedback");
+      require(!tick(11) && gate.reason.find("left_shoulder_yaw")!=std::string::npos,"shoulder timeout");
+      for(int i=0;i<250;++i) require(!tick(1),"restart clean window");
+      require(tick(1),"admission recovery");
+      now+=std::chrono::milliseconds(11);
+      require(!tick(1),"scheduler gap");
+      batch.front().rx_stamp.reset();
+      require(!gate.observe(batch,now,true) && !gate.reason.empty(),"missing RX timestamp");
+      tick(1);
+      require(!gate.observe(batch,now,false) && gate.reason=="logical joint state unavailable",
+        "failed parallel solve");
+      batch.pop_back();
+      require(!gate.observe(batch,now,true),"missing motor");
     }
     require(update_logical_state(states,true), "parallel feedback solve");
     latest_imu_.orientation=tf2::Quaternion(0,0,0,1);
@@ -3164,7 +3221,7 @@ private:
 
     std::lock_guard<std::mutex> lock(state_mutex_);
     current_joint_state_ = std::move(next_state);
-    return true;
+    return current_joint_state_.valid;
   }
 
   // No control thread during pre-arm. In live mode each successful step can energize an axis.
@@ -3760,6 +3817,7 @@ private:
     auto next_tick = SteadyClock::now() + period;
 
     ControlPollHistory poll_history;
+    StickAdmission admission;
     bool last_passive_combo = false;
     bool last_fixed_combo = false;
     bool last_loco_combo = false;
@@ -3793,9 +3851,10 @@ private:
             if (state.rx_stamp) state.stamp = std::min(state.stamp, *state.rx_stamp);
           }
         }
-        if (!states.empty()) {
-          (void)update_logical_state(states, false);
-        }
+        const bool solved = !states.empty() && update_logical_state(states, false);
+        const bool monitor = timed_stick && poll_mode == Mode::kFixed;
+        if (!monitor) admission = StickAdmission{};
+        const bool ready = monitor && admission.observe(states, SteadyClock::now(), solved);
 
         JoySnapshot joy;
         {
@@ -3843,6 +3902,9 @@ private:
             RCLCPP_WARN(get_logger(), "Enter fixed mode and wait for it to settle before danc.");
           } else if (stick_ && std::abs(command_from_joy(joy)[0]) >= .15F) {
             RCLCPP_WARN(get_logger(), "Center the stick and press RB+X again.");
+          } else if (stick_ && !config_.danc_shadow_mode && !ready) {
+            RCLCPP_WARN(get_logger(), "Stay in fixed: require 500 ms of valid 29-axis feedback. %s",
+              admission.reason.c_str());
           } else if (stick_ && !stick_imu_ready(imu, SteadyClock::now())) {
             RCLCPP_WARN(get_logger(), "Stay in fixed: check IMU age, tilt and body rate before retrying RB+X.");
           } else if (stick_ && imu.alignment != StickImuCheck::Result::Consistent) {

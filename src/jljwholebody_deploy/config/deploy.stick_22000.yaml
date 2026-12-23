@@ -25,6 +25,8 @@ deployment:
     max_motor_feedback_age_s: 0.03
     max_tilt_deg: 50.0
     lifecycle_timeout_ms: 100
+    enable_retries: 3
+    enable_retry_interval_ms: 200
     enable_on_start: false
     disable_on_exit: true
 

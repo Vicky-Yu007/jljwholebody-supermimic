@@ -483,6 +483,50 @@ class Bench(unittest.TestCase):
         self.assertNotIn("长间隔", describe(MARKER + fields.replace("ms=13,", "ms=2,")))
         self.assertIn("13.000 ms", describe("fixed safety: stale feedback for y age=0.1s" + fields))
 
+    def test_final_tx_guard_reports_first_axis(self):
+        from feedback_log import describe
+        line = ("control loop exception: Stick feedback older than 10 ms before TX: "
+                "left_shoulder_yaw, outside stationary stop envelope, poll_gap_ms=2.0, "
+                "max_poll_gap_8_ms=11.5, poll_snapshot_ms=0.16")
+        result = describe(line)
+        for token in (e.LEFT, "发送前", "未必最旧", "超出允许保姿", "11.500 ms"):
+            self.assertIn(token, result)
+        self.assertNotIn("缺少轴名", result)
+        self.assertNotIn("取样后才越过", result)
+
+    def test_guarded_stop_transition_includes_age(self):
+        from feedback_log import describe
+        line = ("Mode transition: danc -> stick_stop (Stick feedback older than 10 ms, "
+                "oldest=right_shoulder_yaw, age_ms=11.204000, policy stopped, awaiting fresh batch)")
+        text = describe(line)
+        for token in ("stick_stop", e.RIGHT, "11.204 ms", "缺少取样分段"):
+            self.assertIn(token, text)
+        self.assertNotIn(e.LEFT, text)
+        self.assertNotIn("取样时已超时", text)
+        self.assertNotIn("nan ms", describe(line.replace("11.204000", "nan")))
+        self.assertIsNone(describe("Mode transition: stick_stop -> passive (joystick)"))
+
+    def test_missing_stamp_and_failed_hold(self):
+        from feedback_log import describe
+        self.assertIn(e.LEFT, describe("Missing stick CAN receive timestamp: " + e.LEFT))
+        self.assertIn("日志未区分", describe(
+            "Stick stop: missing fresh batch, repeated fault or unsafe hold"))
+        self.assertIn("IMU", describe("Stick stop: invalid input, passive requested or unstable IMU"))
+        self.assertIn("left_elbow", describe("Stick stop: invalid motor left_elbow"))
+        self.assertIn("不满足", describe("Stick timeout outside settled standing"))
+        self.assertIsNone(describe("mode=danc faults=0 stick_phase=ready_stopped"))
+
+    def test_stop_status_dedup_and_later_fault(self):
+        log = self.tmp / "status.log"
+        log.write_text("mode=stick_stop faults=0\n" * 5 +
+                       "mode=stick_stop Stick stop: invalid motor right_elbow\n"
+                       "mode=passive faults=1\nmode=stick_stop faults=1\n")
+        with patch.object(b, "lab") as lab:
+            self.assertEqual(b.analyze(str(log), self.tmp), 2)
+            lab.assert_not_called()
+        self.assertEqual(self.buf.getvalue().count("行  "), 3)
+        self.assertIn("right_elbow", self.buf.getvalue())
+
     def test_read_only_log_mode(self):
         log = self.tmp / "22000_sample/live.log"
         log.parent.mkdir()
